@@ -37,6 +37,7 @@ child_pid() { cat "$HW_PIDFILE" 2>/dev/null; }
 supervisor() {
     CHILD_PID=""
 
+    # shellcheck disable=SC2329
     stop_child() {
         if [ -n "$CHILD_PID" ]; then
             kill -TERM "$CHILD_PID" 2>/dev/null

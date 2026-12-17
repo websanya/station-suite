@@ -1,6 +1,8 @@
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; no security vulnerability, migration to jiff tracked" },
+]
 
 [licenses]
 version = 2
@@ -20,6 +22,7 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 deny = [
     { name = "openssl-sys", reason = "Use rustls instead of native OpenSSL" },
