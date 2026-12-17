@@ -122,6 +122,7 @@ jobs:
 
           scp "${SCP_OPTS[@]}" release-dist/station-companion-mcp-x86_64-unknown-linux-gnu "${VPS_USER}@${VPS_HOST}:/tmp/station-companion-mcp.new"
 
+          # shellcheck disable=SC2029
           ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" 'bash -s --' "${HEALTHZ_URL}" "${RELEASE_TAG}" <<'REMOTE'
           set -euo pipefail
           HEALTHZ_URL="$1"
