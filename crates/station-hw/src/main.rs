@@ -912,6 +912,7 @@ fn tick_ambient_weather(state: &Arc<AppState>) {
 // ---------------------------------------------------------------------------
 
 fn main() {
+    // nosemgrep: rust.lang.security.args.args -- CLI flag parsing only, argv[0] is skipped
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut profile_path: Option<String> = None;
     let mut listen = DEFAULT_LISTEN.to_string();

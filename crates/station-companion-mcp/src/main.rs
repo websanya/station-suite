@@ -570,6 +570,7 @@ async fn fire_due_reminders(st: &Arc<AppState>) -> Result<(), String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // nosemgrep: rust.lang.security.args.args -- CLI flag parsing only, argv[0] is skipped
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut config_path: Option<String> = None;
     let mut dry_run = false;
