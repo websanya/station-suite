@@ -9,7 +9,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use chrono::{FixedOffset, Timelike, Utc};
+use jiff::tz::Offset;
+use jiff::Timestamp;
 use station_protocol::{ClockRequest, DeviceCommand, Priority};
 
 use crate::config::CompanionConfig;
@@ -109,10 +110,9 @@ fn tz_offset_secs(tz: &str) -> i32 {
 }
 
 fn current_local_minutes(tz: &str) -> u32 {
-    let offset = FixedOffset::east_opt(tz_offset_secs(tz))
-        .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
-    let local = Utc::now().with_timezone(&offset);
-    local.hour() * 60 + local.minute()
+    let offset = Offset::from_seconds(tz_offset_secs(tz)).unwrap_or(Offset::UTC);
+    let local = offset.to_datetime(Timestamp::now());
+    u32::from(local.hour().unsigned_abs()) * 60 + u32::from(local.minute().unsigned_abs())
 }
 
 pub fn parse_open_meteo_report(

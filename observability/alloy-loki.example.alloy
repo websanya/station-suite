@@ -1,0 +1,26 @@
+// Example Grafana Alloy snippet for shipping station-companion-mcp (journald)
+// and speaker syslog files (/var/log/station-syslog/*.log) to Loki.
+
+loki.source.journal "station_companion" {
+  max_age = "1h"
+  matches = "_SYSTEMD_UNIT=station-companion-mcp.service"
+  labels  = {job = "station", service = "station-companion-mcp", source = "journal"}
+  forward_to = [loki.write.central.receiver]
+}
+
+local.file_match "station_speakers" {
+  path_targets = [
+    {__path__ = "/var/log/station-syslog/*.log", job = "station", service = "station-hw", source = "syslog"},
+  ]
+}
+
+loki.source.file "station_speakers" {
+  targets    = local.file_match.station_speakers.targets
+  forward_to = [loki.write.central.receiver]
+}
+
+loki.write "central" {
+  endpoint {
+    url = "http://127.0.0.1:3100/loki/api/v1/push"
+  }
+}

@@ -1,0 +1,107 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+    - uuid: 7df96b18c230490a9a0a9e2307226338
+      name: Templates/Applications
+  templates:
+    - uuid: 9b2f5c1a4e7d4b8fa1234567890abcde
+      template: 'Station Suite by Zabbix agent active'
+      name: 'Station Suite by Zabbix agent active'
+      description: 'Active Zabbix Agent 2 monitoring for station-companion-mcp and station-hw /metrics endpoints (no Prometheus server required).'
+      groups:
+        - name: Templates/Applications
+      macros:
+        - macro: '{$STATION.COMPANION.METRICS_URL}'
+          value: 'http://127.0.0.1:18105/metrics'
+        - macro: '{$STATION.HW.METRICS_URL}'
+          value: 'http://127.0.0.1:18120/metrics'
+        - macro: '{$STATION.SCHEDULER.MAX_AGE}'
+          value: '120'
+      items:
+        - uuid: 1a2b3c4d5e6f4789a012345678900001
+          name: 'Station Companion MCP: raw /metrics'
+          type: ZABBIX_ACTIVE
+          key: 'web.page.get[{$STATION.COMPANION.METRICS_URL}]'
+          delay: 1m
+          history: '0'
+          trends: '0'
+          value_type: TEXT
+        - uuid: 1a2b3c4d5e6f4789a012345678900002
+          name: 'Station Companion MCP: uptime'
+          type: DEPENDENT
+          key: station.companion.uptime
+          delay: '0'
+          history: 14d
+          trends: 90d
+          value_type: FLOAT
+          units: s
+          master_item:
+            key: 'web.page.get[{$STATION.COMPANION.METRICS_URL}]'
+          preprocessing:
+            - type: REGEX
+              parameters:
+                - 'process_uptime_seconds\s+([0-9.]+)'
+                - '\1'
+          triggers:
+            - uuid: 1a2b3c4d5e6f4789a012345678900101
+              expression: 'nodata(/Station Suite by Zabbix agent active/station.companion.uptime,5m)=1'
+              name: 'Station Companion MCP: /metrics unreachable for 5m'
+              priority: HIGH
+            - uuid: 1a2b3c4d5e6f4789a012345678900102
+              expression: 'change(/Station Suite by Zabbix agent active/station.companion.uptime)<0'
+              name: 'Station Companion MCP: service restarted (uptime dropped)'
+              priority: WARNING
+        - uuid: 1a2b3c4d5e6f4789a012345678900003
+          name: 'Station Companion MCP: scheduler last tick age'
+          type: DEPENDENT
+          key: station.companion.scheduler_tick_age
+          delay: '0'
+          history: 14d
+          trends: 90d
+          value_type: FLOAT
+          units: s
+          master_item:
+            key: 'web.page.get[{$STATION.COMPANION.METRICS_URL}]'
+          preprocessing:
+            - type: REGEX
+              parameters:
+                - 'scheduler_last_tick_age_seconds\s+([0-9.]+)'
+                - '\1'
+          triggers:
+            - uuid: 1a2b3c4d5e6f4789a012345678900103
+              expression: 'last(/Station Suite by Zabbix agent active/station.companion.scheduler_tick_age)>{$STATION.SCHEDULER.MAX_AGE}'
+              name: 'Station Companion MCP: reminder scheduler stalled (>{$STATION.SCHEDULER.MAX_AGE}s)'
+              priority: HIGH
+        - uuid: 1a2b3c4d5e6f4789a012345678900004
+          name: 'Station HW: raw /metrics'
+          type: ZABBIX_ACTIVE
+          key: 'web.page.get[{$STATION.HW.METRICS_URL}]'
+          delay: 1m
+          history: '0'
+          trends: '0'
+          value_type: TEXT
+        - uuid: 1a2b3c4d5e6f4789a012345678900005
+          name: 'Station HW: uptime'
+          type: DEPENDENT
+          key: station.hw.uptime
+          delay: '0'
+          history: 14d
+          trends: 90d
+          value_type: FLOAT
+          units: s
+          master_item:
+            key: 'web.page.get[{$STATION.HW.METRICS_URL}]'
+          preprocessing:
+            - type: REGEX
+              parameters:
+                - 'process_uptime_seconds\s+([0-9.]+)'
+                - '\1'
+          triggers:
+            - uuid: 1a2b3c4d5e6f4789a012345678900104
+              expression: 'nodata(/Station Suite by Zabbix agent active/station.hw.uptime,5m)=1'
+              name: 'Station HW: /metrics unreachable for 5m'
+              priority: AVERAGE
+            - uuid: 1a2b3c4d5e6f4789a012345678900105
+              expression: 'change(/Station Suite by Zabbix agent active/station.hw.uptime)<0'
+              name: 'Station HW: daemon restarted (uptime dropped)'
+              priority: WARNING

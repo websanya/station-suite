@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{params, Connection, Row};
 use serde::{Deserialize, Serialize};
 
@@ -109,12 +109,12 @@ fn row_to_pager(r: &Row) -> rusqlite::Result<PagerMessage> {
 }
 
 /// Единый формат времени: UTC, сек precision, суффикс 'Z'.
-fn fmt_utc(dt: &DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+fn fmt_utc(ts: Timestamp) -> String {
+    ts.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 fn now_utc() -> String {
-    fmt_utc(&Utc::now())
+    fmt_utc(Timestamp::now())
 }
 
 pub struct Store {
@@ -171,19 +171,19 @@ impl Store {
             }
         }
 
-        let event = DateTime::parse_from_rfc3339(event_at_utc)
-            .map_err(|_| StoreError::BadTime(event_at_utc.to_string()))?
-            .with_timezone(&Utc);
-        let event_str = fmt_utc(&event);
+        let event: Timestamp = event_at_utc
+            .parse()
+            .map_err(|_| StoreError::BadTime(event_at_utc.to_string()))?;
+        let event_str = fmt_utc(event);
 
         let now = now_utc();
         let conn = self.conn();
         let mut ids = Vec::with_capacity(lead_minutes.len());
         for lead in lead_minutes {
             let remind_at = fmt_utc(
-                &event
-                    .checked_sub_signed(chrono::Duration::minutes(*lead))
-                    .ok_or_else(|| {
+                event
+                    .checked_sub(SignedDuration::from_mins(*lead))
+                    .map_err(|_| {
                         StoreError::BadInput(format!("lead_minutes {lead} overflows datetime"))
                     })?,
             );

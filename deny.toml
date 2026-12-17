@@ -1,8 +1,6 @@
 [advisories]
 version = 2
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; no security vulnerability, migration to jiff tracked" },
-]
+ignore = []
 
 [licenses]
 version = 2

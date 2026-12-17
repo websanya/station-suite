@@ -553,7 +553,9 @@ async fn notify_station_hw(st: &Arc<AppState>, _title: &str) -> Result<(), Strin
 
 async fn fire_due_reminders(st: &Arc<AppState>) -> Result<(), String> {
     // Единый uniform UTC-формат, совпадающий с хранением в store.
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let due = st.store.due_reminders(&now).map_err(|e| e.to_string())?;
     for r in due {
         // Fix #6: mark_fired только при успешном notify_station_hw; иначе warn и
@@ -902,7 +904,9 @@ mod tests {
         st.store
             .add_reminder_stages(
                 "Проверка",
-                &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                &jiff::Timestamp::now()
+                    .strftime("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string(),
                 &[0],
             )
             .unwrap();
@@ -941,7 +945,9 @@ mod tests {
         st.store
             .add_reminder_stages(
                 "Проверка 200 ok=false",
-                &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                &jiff::Timestamp::now()
+                    .strftime("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string(),
                 &[0],
             )
             .unwrap();

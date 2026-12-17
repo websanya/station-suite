@@ -1,7 +1,3 @@
 # OSV-Scanner configuration.
-# Only RustSec informational `unmaintained` notices (no CVE, no CVSS, no fix)
-# are listed here. All actual security vulnerabilities remain strictly blocking.
+# All security vulnerabilities and advisories are strictly blocking.
 
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0543"
-reason = "Informational unmaintained notice for chrono (no security vulnerability); migration to jiff tracked."

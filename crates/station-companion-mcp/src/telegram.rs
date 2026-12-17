@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{SecondsFormat, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use tracing::{info, warn};
 
@@ -116,8 +116,13 @@ pub fn handle_incoming_text(
     if trimmed.starts_with("/remind") {
         return match parse_remind(trimmed) {
             Some((minutes, title)) => {
-                let event_at = Utc::now() + chrono::Duration::minutes(minutes);
-                let when = event_at.to_rfc3339_opts(SecondsFormat::Secs, true);
+                let Ok(event_at) = Timestamp::now().checked_add(SignedDuration::from_mins(minutes))
+                else {
+                    return BotAction::Status {
+                        reply: "Некорректный интервал напоминания.".into(),
+                    };
+                };
+                let when = event_at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
                 let ids = match store.add_reminder_stages(&title, &when, &[0]) {
                     Ok(v) => v,
                     Err(e) => {
