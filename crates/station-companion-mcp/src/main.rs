@@ -1,0 +1,958 @@
+//! station-companion-mcp: companion-контур станции — MCP (Streamable HTTP),
+//! здоровье/метрики, напоминания, pager, радио и управление station-hw.
+
+mod config;
+mod news;
+mod store;
+#[cfg(feature = "telegram")]
+mod telegram;
+mod weather;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use station_protocol::{DeviceCommand, LedRequest, LedTarget, Priority, Rgb};
+use station_telemetry::{HealthSnapshot, MetricsRegistry, TelemetryConfig};
+
+const SERVICE: &str = "station-companion-mcp";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MCP_TOKEN_ENV: &str = "COMPANION_MCP_TOKEN";
+const TICK: Duration = Duration::from_secs(8);
+#[cfg(test)]
+const TOOL_NAMES: [&str; 10] = [
+    "news_digest",
+    "reminder_create",
+    "reminder_list",
+    "reminder_ack",
+    "radio_search",
+    "pager_inbox",
+    "pager_send",
+    "station_control",
+    "weather_details",
+    "morning_briefing",
+];
+
+struct AppState {
+    cfg: config::CompanionConfig,
+    store: Arc<store::Store>,
+    client: reqwest::Client,
+    #[cfg(feature = "telegram")]
+    tg_client: reqwest::Client,
+    metrics: Arc<MetricsRegistry>,
+    started: Instant,
+    ready: AtomicBool,
+    /// Fix #1: Bearer-токен /mcp, обязательный из env `COMPANION_MCP_TOKEN`.
+    mcp_token: String,
+}
+
+// ---------------------------------------------------------------------------
+// Health / metrics
+// ---------------------------------------------------------------------------
+
+async fn healthz(State(st): State<Arc<AppState>>) -> Json<HealthSnapshot> {
+    Json(HealthSnapshot::new(
+        SERVICE,
+        VERSION,
+        st.started.elapsed().as_secs(),
+        true,
+    ))
+}
+
+async fn readyz(State(st): State<Arc<AppState>>) -> Json<HealthSnapshot> {
+    let ready = st.ready.load(Ordering::Relaxed);
+    Json(HealthSnapshot::new(
+        SERVICE,
+        VERSION,
+        st.started.elapsed().as_secs(),
+        ready,
+    ))
+}
+
+async fn status_json(State(st): State<Arc<AppState>>) -> String {
+    HealthSnapshot::new(
+        SERVICE,
+        VERSION,
+        st.started.elapsed().as_secs(),
+        st.ready.load(Ordering::Relaxed),
+    )
+    .with_extra("timezone", json!(st.cfg.timezone))
+    .with_extra("feeds", json!(st.cfg.feeds.len()))
+    .with_extra("contacts", json!(st.cfg.contacts.len()))
+    .to_pretty_json()
+}
+
+async fn metrics_handler(State(st): State<Arc<AppState>>) -> String {
+    st.metrics.increment_counter("metrics_scrapes_total", 1);
+    st.metrics.render_prometheus()
+}
+
+// ---------------------------------------------------------------------------
+// MCP: JSON-RPC 2.0 over Streamable HTTP
+// ---------------------------------------------------------------------------
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Извлекает Bearer-токен; схема 'bearer ' сопоставляется case-insensitively.
+fn bearer_from_headers(headers: &HeaderMap) -> &str {
+    const PREFIX: &str = "bearer ";
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            if v.len() >= PREFIX.len() && v[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+                Some(&v[PREFIX.len()..])
+            } else {
+                None
+            }
+        })
+        .unwrap_or("")
+}
+
+fn error(id: &Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn tool(name: &str, description: &str, schema: Value) -> Value {
+    json!({"name": name, "description": description, "inputSchema": schema})
+}
+
+fn tools_list() -> Value {
+    json!({"tools": [
+        tool("news_digest", "Сводка новостей из фидов companion-контура",
+             json!({"type": "object", "properties": {"rubric": {"type": "string"}}})),
+        tool("reminder_create", "Создать многоступенчатое напоминание",
+             json!({"type": "object", "properties": {
+                 "title": {"type": "string"},
+                 "event_at_utc": {"type": "string", "description": "RFC3339"},
+                 "lead_minutes": {"type": "array", "items": {"type": "integer"}}},
+                "required": ["title", "event_at_utc"]})),
+        tool("reminder_list", "Ближайшие запланированные напоминания",
+             json!({"type": "object", "properties": {"limit": {"type": "integer"}}})),
+        tool("reminder_ack", "Подтвердить (ack) напоминание по id",
+             json!({"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]})),
+        tool("radio_search", "Поиск радиостанций через radio-browser.info",
+             json!({"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]})),
+        tool("pager_inbox", "Непрочитанные pager-сообщения",
+             json!({"type": "object", "properties": {"limit": {"type": "integer"}}})),
+        tool("pager_send", "Отправить сообщение контакту через Telegram-бота",
+             json!({"type": "object", "properties": {
+                 "alias": {"type": "string"}, "text": {"type": "string"}},
+                "required": ["alias", "text"]})),
+        tool("station_control", "Отправить команду на станцию (station-hw)",
+             json!({"type": "object", "properties": {"command": {"type": "object"}}, "required": ["command"]})),
+        tool("weather_details", "Подробная погода сейчас: температура, ощущается, ветер, давление в мм рт. ст., осадки на 12 ч и качество воздуха (AQI/PM2.5)",
+             json!({"type": "object", "properties": {}})),
+        tool("morning_briefing", "Утренний брифинг одной фразой: погода и воздух, ближайшие напоминания и главные новости",
+             json!({"type": "object", "properties": {}})),
+    ]})
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+async fn dispatch(st: &Arc<AppState>, name: &str, args: &Value) -> Result<String, String> {
+    // Fix #2: все reqwest-ошибки редуцируются через without_url(), чтобы
+    // TELEGRAM_BOT_TOKEN (и прочие секреты в URL) не текли в логи/ответы.
+    match name {
+        "news_digest" => {
+            let rubric = args.get("rubric").and_then(Value::as_str);
+            let items = news::fetch_digest(&st.client, &st.cfg, rubric).await;
+            let mut out = news::format_digest_for_llm(&items);
+            out.push_str(&format!("(items: {})\n", items.len()));
+            Ok(out)
+        }
+        "reminder_create" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .ok_or("title required")?;
+            let event = args
+                .get("event_at_utc")
+                .and_then(Value::as_str)
+                .ok_or("event_at_utc (RFC3339) required")?;
+            let leads: Vec<i64> = match args.get("lead_minutes").and_then(Value::as_array) {
+                Some(arr) => arr.iter().filter_map(Value::as_i64).collect(),
+                None => vec![60],
+            };
+            if leads.is_empty() {
+                return Err("lead_minutes must not be empty".into());
+            }
+            let ids = st
+                .store
+                .add_reminder_stages(title, event, &leads)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"created": ids}).to_string())
+        }
+        "reminder_list" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_i64)
+                .unwrap_or(10)
+                .clamp(1, 100);
+            let rows = st
+                .store
+                .list_upcoming_reminders(limit)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string(&rows).unwrap_or_default())
+        }
+        "reminder_ack" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or("id required")?;
+            st.store.ack_reminder(id).map_err(|e| e.to_string())?;
+            Ok(format!("reminder {id} acked"))
+        }
+        "radio_search" => {
+            let q = args
+                .get("query")
+                .and_then(Value::as_str)
+                .ok_or("query required")?;
+            let url = format!(
+                "https://de1.api.radio-browser.info/json/stations/byname/{}",
+                pct_encode(q)
+            );
+            let v: Value = st
+                .client
+                .get(&url)
+                .timeout(TICK)
+                .send()
+                .await
+                .map_err(|e| e.without_url().to_string())?
+                .json()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
+            let arr = v.as_array().ok_or("unexpected radio-browser response")?;
+            let lines: Vec<String> = arr
+                .iter()
+                .take(10)
+                .filter_map(|s| {
+                    let name = s.get("name")?.as_str()?;
+                    let url = s.get("url_resolved").and_then(Value::as_str).unwrap_or("");
+                    Some(format!("{name} — {url}"))
+                })
+                .collect();
+            Ok(if lines.is_empty() {
+                "nothing found".into()
+            } else {
+                lines.join("\n")
+            })
+        }
+        "pager_inbox" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_i64)
+                .unwrap_or(20)
+                .clamp(1, 100);
+            let mark_read = args
+                .get("mark_read")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let rows = st
+                .store
+                .unread_pager_messages(limit)
+                .map_err(|e| e.to_string())?;
+            if mark_read {
+                for r in &rows {
+                    let _ = st.store.mark_pager_read(r.id);
+                }
+            }
+            Ok(serde_json::to_string(&rows).unwrap_or_default())
+        }
+        "pager_send" => {
+            #[cfg(not(feature = "telegram"))]
+            {
+                let _ = args;
+                Err("telegram pager feature is disabled in this build".into())
+            }
+            #[cfg(feature = "telegram")]
+            {
+                let alias = args
+                    .get("alias")
+                    .and_then(Value::as_str)
+                    .ok_or("alias required")?;
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or("text required")?;
+                let contact = st
+                    .cfg
+                    .contacts
+                    .iter()
+                    .find(|c| c.alias == alias)
+                    .ok_or_else(|| format!("unknown contact alias: {alias}"))?;
+                let token = st
+                    .cfg
+                    .telegram_bot_token()
+                    .ok_or("telegram bot token not set")?;
+                telegram::send_message(&st.tg_client, &token, contact.telegram_chat_id, text)
+                    .await?;
+                Ok("sent".to_string())
+            }
+        }
+        "station_control" => {
+            let base = st
+                .cfg
+                .station_hw_url
+                .as_deref()
+                .ok_or("station_hw_url not configured")?;
+            let cmd_value = args
+                .get("command")
+                .cloned()
+                .ok_or("command object required")?;
+            let cmd: DeviceCommand =
+                serde_json::from_value(cmd_value).map_err(|e| e.to_string())?;
+            let mut req = st
+                .client
+                .post(format!("{base}/v1/command"))
+                .timeout(TICK)
+                .json(&cmd);
+            if let Some(tok) = st.cfg.station_hw_token() {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                Ok(if body.is_empty() { "ok".into() } else { body })
+            } else {
+                Err(format!("station-hw {status}: {body}"))
+            }
+        }
+        "weather_details" => {
+            let report = weather::resolve_default_weather_report(&st.client, &st.cfg).await?;
+            Ok(weather::format_report_ru(&report))
+        }
+        "morning_briefing" => {
+            let mut sections = Vec::new();
+            match weather::resolve_default_weather_report(&st.client, &st.cfg).await {
+                Ok(r) => sections.push(format!(
+                    "ПОГОДА И ВОЗДУХ:\n{}",
+                    weather::format_report_ru(&r)
+                )),
+                Err(e) => tracing::warn!("morning_briefing weather: {e}"),
+            }
+            if let Ok(rems) = st.store.list_upcoming_reminders(5) {
+                if !rems.is_empty() {
+                    let list: Vec<String> = rems
+                        .iter()
+                        .map(|r| format!("- {} (событие {})", r.title, r.event_at_utc))
+                        .collect();
+                    sections.push(format!("НАПОМИНАНИЯ:\n{}", list.join("\n")));
+                }
+            }
+            let news_items = news::fetch_digest(&st.client, &st.cfg, None).await;
+            let top: Vec<news::NewsItem> = news_items.into_iter().take(5).collect();
+            if !top.is_empty() {
+                sections.push(format!(
+                    "ГЛАВНЫЕ НОВОСТИ:\n{}",
+                    news::format_digest_for_llm(&top)
+                ));
+            }
+            if sections.is_empty() {
+                Ok("Данных для брифинга пока нет.".into())
+            } else {
+                Ok(sections.join("\n\n"))
+            }
+        }
+        _ => Err(format!("unknown tool: {name}")),
+    }
+}
+
+async fn call_tool(st: &Arc<AppState>, params: &Value) -> Value {
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    match dispatch(st, name, &args).await {
+        Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
+        Err(msg) => json!({"content": [{"type": "text", "text": msg}], "isError": true}),
+    }
+}
+
+/// Fix #7: валидация JSON-RPC на уровне протокола:
+/// - JSON-массив или `jsonrpc != "2.0"` -> -32600 (invalid request);
+/// - notification (нет `id`) -> 202 Accepted, пустое тело;
+/// - `ping` -> `{}`;
+/// - `tools/call` без `name` -> -32602 (invalid params).
+async fn jsonrpc_response(req: &Value, st: &Arc<AppState>) -> (StatusCode, Option<Value>) {
+    if req.is_array() {
+        return (
+            StatusCode::OK,
+            Some(error(
+                &Value::Null,
+                -32600,
+                "invalid request: batch/array not supported",
+            )),
+        );
+    }
+    if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return (
+            StatusCode::OK,
+            Some(error(
+                &Value::Null,
+                -32600,
+                "invalid request: jsonrpc must be \"2.0\"",
+            )),
+        );
+    }
+    if req.get("id").is_none() {
+        // MCP notification (например notifications/initialized): accepted, без тела.
+        return (StatusCode::ACCEPTED, None);
+    }
+
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or(json!({}));
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": SERVICE, "version": VERSION},
+        }),
+        "tools/list" => tools_list(),
+        "ping" => json!({}),
+        "tools/call" => {
+            if params.get("name").and_then(Value::as_str).is_none() {
+                return (
+                    StatusCode::OK,
+                    Some(error(
+                        &id,
+                        -32602,
+                        "invalid params: tools/call requires \"name\"",
+                    )),
+                );
+            }
+            call_tool(st, &params).await
+        }
+        _ => {
+            return (
+                StatusCode::OK,
+                Some(error(&id, -32601, &format!("method not found: {method}"))),
+            )
+        }
+    };
+    (
+        StatusCode::OK,
+        Some(json!({"jsonrpc": "2.0", "id": id, "result": result})),
+    )
+}
+
+async fn mcp_handler(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> impl IntoResponse {
+    st.metrics.increment_counter("mcp_requests_total", 1);
+
+    // Fix #1: constant-time проверка Bearer-токена ВСЕГДА (token гарантированно
+    // непустой — fail-closed на старте).
+    let presented = bearer_from_headers(&headers);
+    if !constant_time_eq(presented.as_bytes(), st.mcp_token.as_bytes()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+
+    let req: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                Json(error(&Value::Null, -32700, "parse error")),
+            )
+                .into_response()
+        }
+    };
+    let (status, payload) = jsonrpc_response(&req, &st).await;
+    st.metrics.increment_counter("mcp_responses_total", 1);
+    match payload {
+        Some(v) => (status, Json(v)).into_response(),
+        None => status.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reminder scheduler
+// ---------------------------------------------------------------------------
+
+async fn notify_station_hw(st: &Arc<AppState>, _title: &str) -> Result<(), String> {
+    let Some(base) = st.cfg.station_hw_url.as_deref() else {
+        tracing::debug!("station_hw_url not set; reminder ring skipped");
+        return Ok(());
+    };
+    let cmds = vec![DeviceCommand::Led(LedRequest {
+        target: LedTarget::Ring,
+        color: Rgb::new(255, 170, 0),
+        priority: Priority::Reminder,
+        ttl_secs: 120,
+        pulse: true,
+    })];
+    for cmd in cmds {
+        let mut req = st
+            .client
+            .post(format!("{base}/v1/command"))
+            .timeout(TICK)
+            .json(&cmd);
+        if let Some(tok) = st.cfg.station_hw_token() {
+            req = req.bearer_auth(tok);
+        }
+        // Fix #2: without_url() — токен station-hw не течёт в ошибки.
+        let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("station-hw status {}", resp.status()));
+        }
+        let body: Value = resp.json().await.map_err(|e| e.without_url().to_string())?;
+        if body.get("ok") != Some(&json!(true)) {
+            return Err(format!(
+                "station-hw rejected: {}",
+                body.get("error").unwrap_or(&Value::Null)
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn fire_due_reminders(st: &Arc<AppState>) -> Result<(), String> {
+    // Единый uniform UTC-формат, совпадающий с хранением в store.
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let due = st.store.due_reminders(&now).map_err(|e| e.to_string())?;
+    for r in due {
+        // Fix #6: mark_fired только при успешном notify_station_hw; иначе warn и
+        // напоминание остаётся scheduled для следующего тика (цикл не прерывается).
+        match notify_station_hw(st, &r.title).await {
+            Ok(()) => {
+                st.store
+                    .mark_reminder_fired(r.id)
+                    .map_err(|e| e.to_string())?;
+                st.metrics.increment_counter("reminders_fired_total", 1);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    reminder = r.id,
+                    "station-hw notify failed: {e}; reminder left scheduled"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config_path: Option<String> = None;
+    let mut dry_run = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                config_path = args.get(i).cloned();
+            }
+            "--dry-run" => dry_run = true,
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let path = config_path.ok_or("--config <path> is required")?;
+    let cfg = config::CompanionConfig::from_file(std::path::Path::new(&path))?;
+    if dry_run {
+        println!("config ok: {path}");
+        return Ok(());
+    }
+
+    // Fix #1: fail-closed startup — без непустого COMPANION_MCP_TOKEN сервер не стартует.
+    let mcp_token = std::env::var(MCP_TOKEN_ENV)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("{MCP_TOKEN_ENV} must be set to a non-empty value"))?;
+
+    station_telemetry::init_logging(&TelemetryConfig {
+        service: SERVICE.into(),
+        version: VERSION.into(),
+        git_sha: option_env!("GIT_SHA").unwrap_or("unknown").into(),
+        device_id: "station".into(),
+        site: "home".into(),
+    });
+
+    let db_path = std::path::Path::new(&cfg.db_path);
+    if let Some(parent) = db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let store = Arc::new(store::Store::open(db_path)?);
+    #[cfg(feature = "telegram")]
+    let tg_client = telegram::build_telegram_client(cfg.telegram_proxy_url.as_deref())?;
+
+    let direct_client = reqwest::Client::builder().no_proxy().build()?;
+    let state = Arc::new(AppState {
+        cfg,
+        store,
+        client: direct_client,
+        #[cfg(feature = "telegram")]
+        tg_client,
+        metrics: MetricsRegistry::new(SERVICE, VERSION, option_env!("GIT_SHA").unwrap_or("dev")),
+        started: Instant::now(),
+        ready: AtomicBool::new(true),
+        mcp_token,
+    });
+
+    // Optional two-way Telegram pager bot (only starts if feature=telegram and TELEGRAM_BOT_TOKEN is set).
+    #[cfg(feature = "telegram")]
+    if let Some(tg_token) = state.cfg.telegram_bot_token() {
+        let tg_client = state.tg_client.clone();
+        let hw_client = state.client.clone();
+        let cfg_clone = state.cfg.clone();
+        let store_clone = Arc::clone(&state.store);
+        let metrics_clone = Arc::clone(&state.metrics);
+        tracing::info!("telegram pager bot enabled");
+        tokio::spawn(async move {
+            telegram::run_polling_loop(
+                tg_client,
+                hw_client,
+                cfg_clone,
+                store_clone,
+                metrics_clone,
+                tg_token,
+            )
+            .await;
+        });
+    } else {
+        tracing::debug!("telegram bot token not set; pager polling disabled");
+    }
+
+    // Scheduler: сверка due-напоминаний каждые 30 секунд.
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Err(e) = fire_due_reminders(&st).await {
+                    tracing::warn!("reminder tick: {e}");
+                }
+            }
+        });
+    }
+
+    // Ambient weather sync: каждые 15 минут обновляет температуру на экранах колонок.
+    if !state.cfg.weather_targets().is_empty() {
+        let client = state.client.clone();
+        let cfg_clone = state.cfg.clone();
+        tokio::spawn(async move {
+            weather::run_weather_loop(client, cfg_clone).await;
+        });
+    }
+
+    let app = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/status.json", get(status_json))
+        .route("/metrics", get(metrics_handler))
+        .route("/mcp", post(mcp_handler))
+        .with_state(Arc::clone(&state));
+
+    let listen = state.cfg.listen.clone();
+    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    tracing::info!(listen = %listen, "station-companion-mcp listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    const TEST_MCP_TOKEN: &str = "test-token";
+
+    fn test_state() -> Arc<AppState> {
+        Arc::new(AppState {
+            cfg: config::CompanionConfig::from_toml("").unwrap(),
+            store: Arc::new(store::Store::open_in_memory().unwrap()),
+            client: reqwest::Client::new(),
+            #[cfg(feature = "telegram")]
+            tg_client: reqwest::Client::new(),
+            metrics: MetricsRegistry::new(SERVICE, VERSION, "test"),
+            started: Instant::now(),
+            ready: AtomicBool::new(true),
+            mcp_token: TEST_MCP_TOKEN.to_string(),
+        })
+    }
+
+    fn auth_headers(value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        h
+    }
+
+    #[tokio::test]
+    async fn tools_list_returns_all_eight_tools() {
+        let (status, body) = jsonrpc_response(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            &test_state(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let resp = body.unwrap();
+        let names: Vec<&str> = resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(names, TOOL_NAMES);
+
+        let (status, body) = jsonrpc_response(
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "initialize"}),
+            &test_state(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let resp = body.unwrap();
+        assert_eq!(resp["result"]["protocolVersion"], json!("2024-11-05"));
+        assert_eq!(resp["result"]["serverInfo"]["name"], json!(SERVICE));
+        assert_eq!(resp["result"]["serverInfo"]["version"], json!(VERSION));
+    }
+
+    /// Fix #7: массив и не-"2.0" jsonrpc -> -32600.
+    #[tokio::test]
+    async fn invalid_requests_return_invalid_request() {
+        let arr = json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]);
+        let (status, body) = jsonrpc_response(&arr, &test_state()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.unwrap()["error"]["code"], json!(-32600));
+
+        let no_version = json!({"id": 1, "method": "ping"});
+        let (_, body) = jsonrpc_response(&no_version, &test_state()).await;
+        assert_eq!(body.unwrap()["error"]["code"], json!(-32600));
+    }
+
+    /// Fix #7: notification (нет id) -> 202 Accepted с пустым телом,
+    /// в том числе через полный handler.
+    #[tokio::test]
+    async fn notification_gets_202_no_body() {
+        let st = test_state();
+        let req = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let (status, body) = jsonrpc_response(&req, &st).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(body.is_none());
+
+        let resp = mcp_handler(
+            State(Arc::clone(&st)),
+            auth_headers("Bearer test-token"),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+
+    /// Fix #7: ping -> {} и tools/call без name -> -32602.
+    #[tokio::test]
+    async fn ping_and_missing_tool_name() {
+        let (status, body) = jsonrpc_response(
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+            &test_state(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.unwrap()["result"], json!({}));
+
+        let (status, body) = jsonrpc_response(
+            &json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {}}),
+            &test_state(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.unwrap()["error"]["code"], json!(-32602));
+    }
+
+    /// Fix #1: Bearer-проверка на /mcp всегда включена, схема case-insensitive.
+    #[tokio::test]
+    async fn mcp_bearer_enforced_case_insensitively() {
+        let st = test_state();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_string();
+
+        // Нет заголовка -> 401.
+        let resp = mcp_handler(State(Arc::clone(&st)), HeaderMap::new(), body.clone())
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Неверный токен -> 401.
+        let resp = mcp_handler(
+            State(Arc::clone(&st)),
+            auth_headers("Bearer wrong"),
+            body.clone(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Схема 'bearer ' в любом регистре -> 200.
+        let resp = mcp_handler(
+            State(Arc::clone(&st)),
+            auth_headers("bearer test-token"),
+            body.clone(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = mcp_handler(
+            State(Arc::clone(&st)),
+            auth_headers("Bearer test-token"),
+            body,
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Fix #2: reqwest-ошибки редуцируются через without_url() — секреты и URL
+    /// не попадают в текст ошибки.
+    #[tokio::test]
+    async fn reqwest_error_redacts_url() {
+        let err = reqwest::Client::new()
+            .get("http://127.0.0.1:1/telemetry?api_key=***")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .expect_err("port 1 must refuse connections");
+        let redacted = err.without_url().to_string();
+        assert!(!redacted.contains("127.0.0.1"));
+        assert!(!redacted.contains("api_key"));
+    }
+
+    /// Fix #6: при сбое notify_station_hw напоминание НЕ помечается fired
+    /// и остаётся scheduled для следующего тика.
+    #[tokio::test]
+    async fn failed_station_notify_keeps_reminder_scheduled() {
+        let st = test_state();
+        // station_hw_url = None => notify возвращает Ok, поэтому проверим
+        // обратный путь: укажем нерабочий URL и запланируем напоминание.
+        let st_cfg = {
+            let mut s = AppState {
+                cfg: config::CompanionConfig::from_toml("").unwrap(),
+                ..(*st).clone_app_state_for_test()
+            };
+            s.cfg.station_hw_url = Some("http://127.0.0.1:1".to_string());
+            s
+        };
+        let st = Arc::new(st_cfg);
+
+        st.store
+            .add_reminder_stages(
+                "Проверка",
+                &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                &[0],
+            )
+            .unwrap();
+
+        fire_due_reminders(&st).await.unwrap();
+
+        // Станция «офлайн» -> remind не fired, остался scheduled.
+        let upcoming = st.store.list_upcoming_reminders(10).unwrap();
+        assert_eq!(upcoming.len(), 1);
+        assert_eq!(upcoming[0].status, "scheduled");
+    }
+
+    /// station-hw returns HTTP 200 with {"ok": false} when preempted or invalid;
+    /// reminder must remain scheduled and NOT be marked fired.
+    #[tokio::test]
+    async fn station_hw_ok_false_keeps_reminder_scheduled() {
+        let mock = Router::new().route(
+            "/v1/command",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({"ok": false, "error": "preempted"})),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let mut s = test_state().clone_app_state_for_test();
+        s.cfg.station_hw_url = Some(format!("http://{addr}"));
+        let st = Arc::new(s);
+
+        st.store
+            .add_reminder_stages(
+                "Проверка 200 ok=false",
+                &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                &[0],
+            )
+            .unwrap();
+
+        fire_due_reminders(&st).await.unwrap();
+        server.abort();
+
+        let upcoming = st.store.list_upcoming_reminders(10).unwrap();
+        assert_eq!(upcoming.len(), 1);
+        assert_eq!(upcoming[0].status, "scheduled");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+impl AppState {
+    /// Небольшой хелпер для тестов: копия состояния без clone всего Arc.
+    fn clone_app_state_for_test(&self) -> AppState {
+        AppState {
+            cfg: config::CompanionConfig::from_toml("").unwrap(),
+            store: Arc::new(store::Store::open_in_memory().unwrap()),
+            client: reqwest::Client::new(),
+            #[cfg(feature = "telegram")]
+            tg_client: reqwest::Client::new(),
+            metrics: MetricsRegistry::new(SERVICE, VERSION, "test"),
+            started: Instant::now(),
+            ready: AtomicBool::new(true),
+            mcp_token: "test-token".to_string(),
+        }
+    }
+}

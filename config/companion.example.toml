@@ -1,0 +1,45 @@
+# station-companion-mcp example configuration
+# Secrets MUST be passed via environment variables (or systemd LoadCredential=), never in this file:
+#   COMPANION_MCP_TOKEN  — required (fail-closed)
+#   STATION_HW_TOKEN     — required if station_hw_url / weather_station_urls are set
+#   RSS_BRIDGE_TOKEN     — optional (required only for kind = "telegram_bridge" feeds)
+#   TELEGRAM_BOT_TOKEN   — optional (enables two-way Telegram pager when set)
+
+listen = "127.0.0.1:18105"
+timezone = "UTC"
+db_path = "/var/lib/station-companion/companion.db"
+
+# Optional RSS-Bridge base URL for public Telegram channel Atom feeds
+# rss_bridge_base_url = "http://127.0.0.1:8085/"
+
+# Default station-hw control endpoint (loopback or WireGuard address)
+station_hw_url = "http://127.0.0.1:18120"
+
+# Ambient weather + AQI screen sync (Open-Meteo, 20s clock / 5s temp / 5s feels-like / 5s AQI)
+weather_station_urls = ["http://127.0.0.1:18120"]
+weather_default_lat = 51.5074
+weather_default_lon = -0.1278
+weather_quiet_hours = "23:00-07:00"
+weather_aqi_threshold = 45
+
+# Optional SOCKS5 proxy used ONLY for Telegram Bot API (never for direct RSS or station-hw)
+# telegram_proxy_url = "socks5h://127.0.0.1:1080"
+telegram_bot_token_env = "TELEGRAM_BOT_TOKEN"
+
+[[feeds]]
+name = "Example News"
+rubric = "main"
+target = "https://example.org/feed.xml"
+kind = "rss"
+
+[[feeds]]
+name = "Example Tech"
+rubric = "science"
+target = "https://example.org/tech.xml"
+kind = "rss"
+
+# Optional allowlisted contacts for two-way Telegram pager (fail-closed whitelist)
+# [[contacts]]
+# alias = "family"
+# display_name = "Family Member"
+# telegram_chat_id = 123456789

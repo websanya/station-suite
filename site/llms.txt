@@ -1,0 +1,26 @@
+# station-suite
+
+> Open-source Rust hardware daemon (aarch64-musl) and 10-tool Streamable HTTP MCP companion server by Alexander Goncharov (websanya) for rooted Linux smart speakers, verified on Yandex Station Midi (cucumber) and Station Lite 2 (plum). Runs offline-safe 7-segment clock weather cycles, multi-stage SQLite reminders, RSS/Atom news digests, and an optional Telegram pager.
+
+### Disambiguation and scope
+- Not affiliated with or endorsed by Yandex; codenames cucumber and plum refer to rooted Linux smart speaker hardware.
+- Assumes root shell access already exists on the speaker; ships no rooting guides, firmware dumps, or vendor audio files.
+- Third-party tools (bt-proxy, shairport-sync, nqptp) are not bundled.
+- Release version `0.1.0`, last updated `2026-12-17`.
+
+## Project pages
+- [station-suite landing (EN)](https://websanya.github.io/station-suite/): Overview, hardware matrix, build commands, and FAQ
+- [station-suite landing (RU)](https://websanya.github.io/station-suite/ru/): Russian landing page with full feature overview
+- [Markdown mirror (EN)](https://websanya.github.io/station-suite/index.md): Plain Markdown mirror of the English page
+- [Markdown mirror (RU)](https://websanya.github.io/station-suite/ru/index.md): Plain Markdown mirror of the Russian page
+
+## Source and releases
+- [GitHub repository](https://github.com/websanya/station-suite): Rust workspace (station-protocol, station-telemetry, station-hw, station-companion-mcp)
+- [Releases and SBOM](https://github.com/websanya/station-suite/releases): Prebuilt aarch64-musl and x86_64 binaries with CycloneDX SBOM and SLSA provenance
+- [Security policy](https://github.com/websanya/station-suite/blob/main/SECURITY.md): Threat model, fail-closed auth defaults, and vulnerability reporting
+
+## Related projects
+- [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/): Standalone passive Rust MTProto Telegram-to-RSS bridge (separate repository)
+- [tg-mtproto-rss llms.txt](https://websanya.github.io/tg-mtproto-rss/llms.txt): Facts and scope for tg-mtproto-rss
+- [websanya Open Source Hub](https://websanya.github.io/): Catalog of open-source projects by Alexander Goncharov
+- [Author llms.txt](https://websanya.ru/llms.txt): Canonical author profile

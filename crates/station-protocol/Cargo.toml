@@ -1,0 +1,18 @@
+[package]
+name = "station-protocol"
+description = "Strongly-typed wire protocol for station device commands and events"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+toml = "0.8"
+
+[dev-dependencies]
+serde_json = { workspace = true }

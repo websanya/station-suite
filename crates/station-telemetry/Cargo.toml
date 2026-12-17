@@ -1,0 +1,25 @@
+[package]
+name = "station-telemetry"
+description = "Zero-bloat structured logging, Prometheus-style metrics and health snapshots for station services"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+toml = "0.8"
+
+[features]
+default = []
+otlp = []
+sentry = []

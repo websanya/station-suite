@@ -1,0 +1,21 @@
+[package]
+name = "station-hw"
+description = "Zero-tokio on-device hardware daemon for rooted Linux smart speakers (ring/logo LEDs, 7-seg clock, proximity, light, audio routing)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+station-protocol = { path = "../station-protocol" }
+station-telemetry = { path = "../station-telemetry" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = "0.8"
+tracing = { workspace = true }

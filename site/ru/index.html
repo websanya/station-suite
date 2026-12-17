@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="ru" data-asset-base="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';">
+  <meta name="color-scheme" content="light dark">
+  <meta id="meta-theme-color" name="theme-color" content="#0d1016">
+  <script src="../theme-init.js"></script>
+  <title>station-suite | Rust-демон и MCP-сервер для умных колонок</title>
+  <meta name="description" content="Статический Rust-демон (aarch64-musl) и MCP-сервер с 10 инструментами для рутованных Яндекс Станции Миди (cucumber) и Лайт 2 (plum).">
+  <link rel="canonical" href="https://websanya.github.io/station-suite/ru/">
+  <link rel="alternate" hreflang="en" href="https://websanya.github.io/station-suite/">
+  <link rel="alternate" hreflang="ru" href="https://websanya.github.io/station-suite/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://websanya.github.io/station-suite/">
+  <link rel="alternate" type="text/markdown" href="https://websanya.github.io/station-suite/ru/index.md">
+  <link rel="me" href="https://websanya.ru/">
+  <link rel="icon" href="../favicon.ico" sizes="32x32">
+  <link rel="icon" type="image/png" sizes="48x48" href="../favicon-48x48.png">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg" sizes="any">
+  <link rel="apple-touch-icon" sizes="180x180" href="../apple-touch-icon.png">
+  <link rel="manifest" href="../site.webmanifest">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="websanya Open Source">
+  <meta property="og:locale" content="ru_RU">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta property="og:title" content="station-suite | Rust-демон и MCP-сервер для умных колонок">
+  <meta property="og:description" content="Статический Rust-демон (aarch64-musl) и MCP-сервер с 10 инструментами для рутованных Яндекс Станции Миди (cucumber) и Лайт 2 (plum).">
+  <meta property="og:url" content="https://websanya.github.io/station-suite/ru/">
+  <meta property="og:image" content="https://websanya.github.io/station-suite/og-image-ru.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="station-suite, Rust-демон и MCP-сервер для рутованных умных колонок на Linux">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="station-suite | Rust-демон и MCP-сервер для умных колонок">
+  <meta name="twitter:description" content="Статический Rust-демон (aarch64-musl) и MCP-сервер с 10 инструментами для рутованных Яндекс Станции Миди (cucumber) и Лайт 2 (plum).">
+  <meta name="twitter:image" content="https://websanya.github.io/station-suite/og-image-ru.png">
+  <meta name="twitter:image:alt" content="station-suite, Rust-демон и MCP-сервер для рутованных умных колонок на Linux">
+  <link rel="stylesheet" href="../styles.css">
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Person","@id":"https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117","name":"Александр Гончаров","alternateName":["websanya","Alexander Goncharov","Вебсаня"],"url":"https://websanya.ru/","sameAs":["https://github.com/websanya","https://t.me/websanya","https://habr.com/ru/users/websanya/","https://contacts.usetech.ru/websanya/"]},{"@type":"WebPage","@id":"https://websanya.github.io/station-suite/ru/#webpage","url":"https://websanya.github.io/station-suite/ru/","name":"station-suite | Rust-демон и MCP-сервер для умных колонок","description":"Статический Rust-демон (aarch64-musl) и MCP-сервер с 10 инструментами для рутованных Яндекс Станции Миди (cucumber) и Лайт 2 (plum).","inLanguage":"ru","isPartOf":{"@id":"https://websanya.github.io/#website"},"mainEntity":{"@id":"https://websanya.github.io/station-suite/#software"},"primaryImageOfPage":{"@type":"ImageObject","url":"https://websanya.github.io/station-suite/og-image-ru.png"},"relatedLink":["https://websanya.github.io/tg-mtproto-rss/ru/","https://websanya.ru/"],"datePublished":"2026-12-17","dateModified":"2026-12-17"},{"@type":"BreadcrumbList","@id":"https://websanya.github.io/station-suite/ru/#breadcrumb","itemListElement":[{"@type":"ListItem","position":1,"name":"websanya Open Source","item":"https://websanya.github.io/ru/"},{"@type":"ListItem","position":2,"name":"station-suite","item":"https://websanya.github.io/station-suite/ru/"}]},{"@type":["SoftwareApplication","SoftwareSourceCode"],"@id":"https://websanya.github.io/station-suite/#software","name":"station-suite","description":"Статический Rust-демон (aarch64-musl) и MCP-сервер с 10 инструментами для рутованных Яндекс Станции Миди (cucumber) и Лайт 2 (plum).","url":"https://websanya.github.io/station-suite/ru/","codeRepository":"https://github.com/websanya/station-suite","programmingLanguage":"Rust","operatingSystem":"Linux (aarch64-musl, x86_64)","applicationCategory":"UtilitiesApplication","softwareVersion":"0.1.0","datePublished":"2026-12-17","dateModified":"2026-12-17","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/websanya/station-suite/releases","installUrl":"https://websanya.github.io/station-suite/ru/#install","softwareRequirements":"Rooted Linux smart speaker (aarch64) and Rust 1.85+ or prebuilt binaries","softwareHelp":"https://github.com/websanya/station-suite/blob/main/README.md","featureList":["Статический Rust-демон aarch64-musl без Tokio для железа колонки","Цикл 20/5/5 для часов, температуры, ощущается как и индекса качества воздуха AQI","MCP-сервер с 10 инструментами, дедупликацией новостей и напоминаниями в SQLite","Опциональный Telegram-пейджер с белым списком chat_id за Cargo-фичей","Fail-closed Bearer-авторизация и Prometheus /metrics"],"author":{"@id":"https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"},"offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}]}</script>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <a class="brand" href="https://websanya.github.io/station-suite/ru/">
+        <img src="../favicon.svg" alt="" width="24" height="24">
+        <span>station-suite</span>
+      </a>
+      <nav class="nav-controls" aria-label="Navigation">
+        <a class="pill" href="https://websanya.github.io/ru/">Все проекты</a>
+        <a class="pill" href="../" hreflang="en" lang="en">English</a>
+        <a class="pill" href="./" hreflang="ru" lang="ru" aria-current="page">RU</a>
+        <button id="theme-toggle" class="pill" type="button" data-label-dark="Темная" data-label-light="Светлая">Темная</button>
+      </nav>
+    </header>
+
+    <main>
+      <div class="hero">
+        <span class="eyebrow">Rust workspace · v0.1.0</span>
+        <h1>Rust-демон и MCP-сервер для рутованных умных колонок</h1>
+        <p class="lead">station-suite делит автоматизацию колонки на две части. Статический бинарник на 1,2 МБ прямо на устройстве управляет кольцом, 7-сегментными часами и датчиком приближения, а серверный MCP-контур берет на себя новости, погоду, напоминания, радио и опциональный Telegram-пейджер.</p>
+        <div class="cta-row">
+          <a class="btn primary" href="https://github.com/websanya/station-suite">Открыть на GitHub</a>
+          <a class="btn" href="#install">Сборка и запуск</a>
+        </div>
+        <p class="disclaimer">Проверено на рутованных Яндекс Станции Миди (cucumber) и Станции Лайт 2 (plum). Проект не связан с Яндексом и не поддерживается им. Предполагается, что root-доступ у вас уже есть; инструкций по рутованию и прошивок в репозитории нет.</p>
+      </div>
+
+      <section aria-labelledby="sec-arch">
+        <h2 id="sec-arch">Четыре крейта, четкая граница</h2>
+        <div class="grid">
+        <article class="card">
+          <h3><code>station-hw</code></h3>
+          <p>Статический бинарник aarch64-musl без Tokio (~1,2 МБ). Управляет RGB-кольцом, 4-разрядными часами, ночником, рассветом и жестами датчика приближения с fail-closed авторизацией.</p>
+        </article>
+        <article class="card">
+          <h3><code>station-companion-mcp</code></h3>
+          <p>MCP-сервер на Streamable HTTP с 10 инструментами. Собирает новости из RSS/Atom, ведет многоступенчатые напоминания в SQLite, ищет радио, отдает погоду/AQI и утренний брифинг.</p>
+        </article>
+        <article class="card">
+          <h3><code>station-protocol</code></h3>
+          <p>Типизированные команды, правила приоритетного арбитража и TOML-профили железа (cucumber.toml, plum.toml).</p>
+        </article>
+        <article class="card">
+          <h3><code>station-telemetry</code></h3>
+          <p>Структурные JSON-логи, /healthz, /readyz и Prometheus-метрики /metrics для обоих демонов.</p>
+        </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="sec-clock">
+        <h2 id="sec-clock">Цикл часов, погоды и воздуха на экране</h2>
+        <p>Днем station-hw показывает 20 секунд штатные часы, затем 5 секунд температуру на улице и (если разница не меньше 2°C) 5 секунд «ощущается как» с мигающим значком градуса. Когда European AQI превышает заданный порог, добавляется 5-секундный кадр смога вида A 55 без значка градуса. Перед отрисовкой демон снимает текущую яркость и проверяет стабильность кадра за два тика, чтобы не затирать громкость и таймеры. В ночные тихие часы (23:00-07:00) на экране остаются спокойные статичные часы.</p>
+      </section>
+
+      <section aria-labelledby="sec-hw">
+        <h2 id="sec-hw">Проверенные модели</h2>
+        <table>
+          <thead>
+            <tr><th scope="col">Модель</th><th scope="col">Кодовое имя</th><th scope="col">Индикация</th><th scope="col">Датчики</th><th scope="col">Статус</th></tr>
+          </thead>
+          <tbody>
+          <tr><th scope="row">Яндекс Станция Миди</th><td>cucumber</td><td>Кольцо 24 LED, логотип 6 LED, часы 4 разряда (aw21036)</td><td>Освещенность LTR-308, приближение AW96105</td><td>Проверено в быту</td></tr>
+          <tr><th scope="row">Яндекс Станция Лайт 2</th><td>plum</td><td>Кольцо 12 LED, 36-сегментные часы</td><td>Датчик освещенности</td><td>Проверено в быту</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="install" aria-labelledby="sec-install">
+        <h2 id="sec-install">Сборка и проверка</h2>
+        <div class="code-block">
+          <button class="copy-btn" type="button" data-copy="Копировать" data-copied="Скопировано">Копировать</button>
+          <pre><code>cargo test --workspace --locked
+cargo test -p station-companion-mcp --no-default-features --locked
+
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build --release --locked --target aarch64-unknown-linux-musl -p station-hw</code></pre>
+        </div>
+      </section>
+
+      <section class="faq" aria-labelledby="sec-faq">
+        <h2 id="sec-faq">Частые вопросы</h2>
+        <details>
+          <summary>Есть ли в репозитории инструкции по рутованию или прошивки?</summary>
+          <p>Нет. Проект рассчитан на устройства, где у вас уже есть root-доступ, и не содержит файлов производителя.</p>
+        </details>
+        <details>
+          <summary>Можно ли запускать station-companion-mcp без Telegram?</summary>
+          <p>Да. Двусторонний пейджер вынесен за Cargo-фичу telegram и не запускает опрос, пока не задан TELEGRAM_BOT_TOKEN.</p>
+        </details>
+        <details>
+          <summary>Как защищен доступ по локальной сети или VPN?</summary>
+          <p>Оба демона по умолчанию слушают 127.0.0.1 и отказываются стартовать на внешних адресах без Bearer-токенов. Текст из RSS и Telegram оборачивается в маркеры с одноразовым nonce до передачи в LLM.</p>
+        </details>
+      </section>
+    </main>
+
+    <footer>
+      <span><a href="https://websanya.ru/">Александр Гончаров (websanya)</a> · MIT OR Apache-2.0</span>
+      <span><a href="https://websanya.github.io/tg-mtproto-rss/ru/">Связанный проект: tg-mtproto-rss</a> · <a href="https://websanya.github.io/station-suite/llms.txt">llms.txt</a></span>
+    </footer>
+  </div>
+  <script src="../app.js" defer></script>
+</body>
+</html>

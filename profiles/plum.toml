@@ -1,0 +1,30 @@
+# Device profile: "plum" (Station Lite gen 2 class)
+# Verified layout: top RGB ring, 36-segment LED clock rendered on /dev/fb0,
+# no proximity sensor, no BT audio source, no PD supply.
+
+model = "plum"
+
+# --- LED geometry ---
+# Top ring; the 36-segment clock shares /dev/fb0 via clock_led_prefix names.
+ring_leds = 12
+logo_leds = 0
+
+# --- Framebuffers ---
+ring_fb = "/dev/fb0"
+
+# --- LED sysfs name prefixes ---
+ring_led_prefix = "plum:white:ring-"
+logo_led_prefix = "plum:white:logo-"
+clock_led_prefix = "plum:white:clock"
+
+# --- Sensors / sysfs ---
+light_sensor = "/sys/bus/iio/devices/iio:device0/in_intensity_raw"
+thermal_zone = "/sys/class/thermal/thermal_zone0/temp"
+
+[capabilities]
+has_proximity = false
+has_ring_fb = true
+has_logo_fb = false
+has_clock = true
+has_bt_source = false
+has_pd = false

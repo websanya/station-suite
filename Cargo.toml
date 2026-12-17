@@ -1,0 +1,33 @@
+[workspace]
+members = [
+    "crates/station-protocol",
+    "crates/station-telemetry",
+    "crates/station-hw",
+    "crates/station-companion-mcp",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/websanya/station-suite"
+authors = ["Alexander <websanya>"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+# Keep unwind so catch_unwind in station-hw and JoinError isolation in tokio work in release builds.
+panic = "unwind"

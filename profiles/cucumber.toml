@@ -1,0 +1,37 @@
+# Device profile: "cucumber" (Station Midi class)
+# Verified sysfs layout: 24-LED ring on /dev/fb0, 6-LED logo on /dev/fb1,
+# ALS ltr308als01, proximity diff sensor on i2c 1-0012, PD supply ya_pd,
+# BT audio source supported.
+
+model = "cucumber"
+
+# --- LED geometry ---
+ring_leds = 24
+logo_leds = 6
+
+# --- Framebuffers ---
+ring_fb = "/dev/fb0"
+logo_fb = "/dev/fb1"
+
+# --- LED sysfs name prefixes ---
+ring_led_prefix = "cucumber:white:ring-"
+logo_led_prefix = "cucumber:white:logo-"
+clock_led_prefix = "cucumber:white:clock-"
+
+# --- Sensors / sysfs ---
+light_sensor_name = "ltr308als01"
+proximity_diff_path = "/sys/bus/i2c/devices/1-0012/diff"
+thermal_zone = "/sys/class/thermal/thermal_zone0/temp"
+pd_supply_path = "/sys/class/power_supply/ya_pd"
+
+# --- Connectivity ---
+# Filled at provisioning time on the device; kept out of the repo.
+# bt_headphones_mac = "AA:BB:CC:DD:EE:FF"
+
+[capabilities]
+has_proximity = true
+has_ring_fb = true
+has_logo_fb = true
+has_clock = true
+has_bt_source = true
+has_pd = true

@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';">
+  <meta name="color-scheme" content="light dark">
+  <meta id="meta-theme-color" name="theme-color" content="#0d1016">
+  <script src="theme-init.js"></script>
+  <title>station-suite | Rust daemon and MCP server for smart speakers</title>
+  <meta name="description" content="Rust hardware daemon (aarch64-musl) and 10-tool MCP companion server for rooted Yandex Station Midi (cucumber) and Lite 2 (plum).">
+  <link rel="canonical" href="https://websanya.github.io/station-suite/">
+  <link rel="alternate" hreflang="en" href="https://websanya.github.io/station-suite/">
+  <link rel="alternate" hreflang="ru" href="https://websanya.github.io/station-suite/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://websanya.github.io/station-suite/">
+  <link rel="alternate" type="text/markdown" href="https://websanya.github.io/station-suite/index.md">
+  <link rel="me" href="https://websanya.ru/">
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="icon" type="image/png" sizes="48x48" href="favicon-48x48.png">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" sizes="any">
+  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
+  <link rel="manifest" href="site.webmanifest">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="websanya Open Source">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="ru_RU">
+  <meta property="og:title" content="station-suite | Rust daemon and MCP server for smart speakers">
+  <meta property="og:description" content="Rust hardware daemon (aarch64-musl) and 10-tool MCP companion server for rooted Yandex Station Midi (cucumber) and Lite 2 (plum).">
+  <meta property="og:url" content="https://websanya.github.io/station-suite/">
+  <meta property="og:image" content="https://websanya.github.io/station-suite/og-image.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="station-suite Rust hardware daemon and MCP server for rooted Linux smart speakers">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="station-suite | Rust daemon and MCP server for smart speakers">
+  <meta name="twitter:description" content="Rust hardware daemon (aarch64-musl) and 10-tool MCP companion server for rooted Yandex Station Midi (cucumber) and Lite 2 (plum).">
+  <meta name="twitter:image" content="https://websanya.github.io/station-suite/og-image.png">
+  <meta name="twitter:image:alt" content="station-suite Rust hardware daemon and MCP server for rooted Linux smart speakers">
+  <link rel="stylesheet" href="styles.css">
+  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Person","@id":"https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117","name":"Alexander Goncharov","alternateName":["websanya","Александр Гончаров","Вебсаня"],"url":"https://websanya.ru/","sameAs":["https://github.com/websanya","https://t.me/websanya","https://habr.com/ru/users/websanya/","https://contacts.usetech.ru/websanya/"]},{"@type":"WebPage","@id":"https://websanya.github.io/station-suite/#webpage","url":"https://websanya.github.io/station-suite/","name":"station-suite | Rust daemon and MCP server for smart speakers","description":"Rust hardware daemon (aarch64-musl) and 10-tool MCP companion server for rooted Yandex Station Midi (cucumber) and Lite 2 (plum).","inLanguage":"en","isPartOf":{"@id":"https://websanya.github.io/#website"},"mainEntity":{"@id":"https://websanya.github.io/station-suite/#software"},"primaryImageOfPage":{"@type":"ImageObject","url":"https://websanya.github.io/station-suite/og-image.png"},"relatedLink":["https://websanya.github.io/tg-mtproto-rss/","https://websanya.ru/"],"datePublished":"2026-12-17","dateModified":"2026-12-17"},{"@type":"BreadcrumbList","@id":"https://websanya.github.io/station-suite/#breadcrumb","itemListElement":[{"@type":"ListItem","position":1,"name":"websanya Open Source","item":"https://websanya.github.io/"},{"@type":"ListItem","position":2,"name":"station-suite","item":"https://websanya.github.io/station-suite/"}]},{"@type":["SoftwareApplication","SoftwareSourceCode"],"@id":"https://websanya.github.io/station-suite/#software","name":"station-suite","description":"Rust hardware daemon (aarch64-musl) and 10-tool MCP companion server for rooted Yandex Station Midi (cucumber) and Lite 2 (plum).","url":"https://websanya.github.io/station-suite/","codeRepository":"https://github.com/websanya/station-suite","programmingLanguage":"Rust","operatingSystem":"Linux (aarch64-musl, x86_64)","applicationCategory":"UtilitiesApplication","softwareVersion":"0.1.0","datePublished":"2026-12-17","dateModified":"2026-12-17","license":"https://opensource.org/licenses/MIT","downloadUrl":"https://github.com/websanya/station-suite/releases","installUrl":"https://websanya.github.io/station-suite/#install","softwareRequirements":"Rooted Linux smart speaker (aarch64) and Rust 1.85+ or prebuilt binaries","softwareHelp":"https://github.com/websanya/station-suite/blob/main/README.md","featureList":["Zero-tokio static aarch64-musl on-device hardware daemon","20s/5s/5s ambient clock, outdoor temp, feels-like, and European AQI display cycle","10-tool Streamable HTTP MCP server with RSS/Atom dedup and multi-stage SQLite reminders","Optional allowlisted two-way Telegram pager behind a Cargo feature flag","Fail-closed bearer authentication and Prometheus /metrics"],"author":{"@id":"https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"},"offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}]}</script>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <a class="brand" href="https://websanya.github.io/station-suite/">
+        <img src="favicon.svg" alt="" width="24" height="24">
+        <span>station-suite</span>
+      </a>
+      <nav class="nav-controls" aria-label="Navigation">
+        <a class="pill" href="https://websanya.github.io/">All projects</a>
+        <a class="pill" href="./" hreflang="en" lang="en" aria-current="page">EN</a>
+        <a class="pill" href="ru/" hreflang="ru" lang="ru">Русский</a>
+        <button id="theme-toggle" class="pill" type="button" data-label-dark="Dark" data-label-light="Light">Dark</button>
+      </nav>
+    </header>
+
+    <main>
+      <div class="hero">
+        <span class="eyebrow">Rust workspace · v0.1.0</span>
+        <h1>Rust control plane and MCP server for rooted smart speakers</h1>
+        <p class="lead">station-suite splits speaker automation in two. A 1.2 MB static binary on the device owns the LED ring, 7-segment clock, and proximity sensor, while a server-side MCP daemon handles news digests, weather, reminders, radio, and an optional Telegram pager.</p>
+        <div class="cta-row">
+          <a class="btn primary" href="https://github.com/websanya/station-suite">View on GitHub</a>
+          <a class="btn" href="#install">Build and deploy</a>
+        </div>
+        <p class="disclaimer">Tested on rooted Yandex Station Midi (cucumber) and Station Lite 2 (plum). Not affiliated with or endorsed by Yandex. Assumes you already have root access; no rooting guides or vendor firmware are included.</p>
+      </div>
+
+      <section aria-labelledby="sec-arch">
+        <h2 id="sec-arch">Four crates, clear split</h2>
+        <div class="grid">
+        <article class="card">
+          <h3><code>station-hw</code></h3>
+          <p>Zero-tokio static aarch64-musl binary (~1.2 MB). Drives RGB rings, 4-digit 7-segment clock, nightlight, sunrise ramps, and proximity gestures with fail-closed auth.</p>
+        </article>
+        <article class="card">
+          <h3><code>station-companion-mcp</code></h3>
+          <p>Streamable HTTP MCP server exposing 10 tools. Covers multi-source RSS/Atom digests, multi-stage SQLite reminders, Radio Browser, Open-Meteo weather/AQI, and morning briefings.</p>
+        </article>
+        <article class="card">
+          <h3><code>station-protocol</code></h3>
+          <p>Strongly-typed wire commands, priority arbitration rules, and TOML hardware profiles (cucumber.toml, plum.toml).</p>
+        </article>
+        <article class="card">
+          <h3><code>station-telemetry</code></h3>
+          <p>Structured JSON logs, /healthz, /readyz, and Prometheus /metrics shared across daemons.</p>
+        </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="sec-clock">
+        <h2 id="sec-clock">Clock and ambient weather cycle</h2>
+        <p>During daytime hours, station-hw rotates 20 seconds of stock time, 5 seconds of outdoor temperature, and 5 seconds of feels-like temperature with a blinking degree LED whenever the gap reaches 2°C. If European AQI crosses your threshold, a 5-second smog frame (such as A 55) appears without the degree sign. Before drawing, the daemon snapshots live LED brightness and checks two consecutive ticks for stability so volume changes and timers are never overwritten. Inside quiet night hours (23:00-07:00), the display stays on static time.</p>
+      </section>
+
+      <section aria-labelledby="sec-hw">
+        <h2 id="sec-hw">Verified hardware matrix</h2>
+        <table>
+          <thead>
+            <tr><th scope="col">Model</th><th scope="col">Codename</th><th scope="col">Display</th><th scope="col">Sensors</th><th scope="col">Status</th></tr>
+          </thead>
+          <tbody>
+          <tr><th scope="row">Yandex Station Midi</th><td>cucumber</td><td>24-LED ring, 6-LED logo, 4-digit clock (aw21036)</td><td>LTR-308 lux, AW96105 proximity</td><td>Verified daily</td></tr>
+          <tr><th scope="row">Yandex Station Lite 2</th><td>plum</td><td>12-LED ring, 4-digit 36-segment clock</td><td>Ambient light</td><td>Verified daily</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="install" aria-labelledby="sec-install">
+        <h2 id="sec-install">Build and verify</h2>
+        <div class="code-block">
+          <button class="copy-btn" type="button" data-copy="Copy" data-copied="Copied">Copy</button>
+          <pre><code>cargo test --workspace --locked
+cargo test -p station-companion-mcp --no-default-features --locked
+
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build --release --locked --target aarch64-unknown-linux-musl -p station-hw</code></pre>
+        </div>
+      </section>
+
+      <section class="faq" aria-labelledby="sec-faq">
+        <h2 id="sec-faq">Frequently asked questions</h2>
+        <details>
+          <summary>Does station-suite include rooting instructions or firmware?</summary>
+          <p>No. It assumes you already have a root shell on your speaker and ships zero vendor files or firmware images.</p>
+        </details>
+        <details>
+          <summary>Can I run station-companion-mcp without Telegram?</summary>
+          <p>Yes. The two-way Telegram pager is gated behind the optional telegram Cargo feature and stays dormant unless TELEGRAM_BOT_TOKEN is set.</p>
+        </details>
+        <details>
+          <summary>How does it stay safe when exposed on a LAN or VPN?</summary>
+          <p>Both daemons bind 127.0.0.1 by default and refuse to start on non-loopback addresses without bearer tokens. RSS and Telegram content is wrapped in per-call nonce delimiters before reaching an LLM.</p>
+        </details>
+      </section>
+    </main>
+
+    <footer>
+      <span><a href="https://websanya.ru/">Alexander Goncharov (websanya)</a> · MIT OR Apache-2.0</span>
+      <span><a href="https://websanya.github.io/tg-mtproto-rss/">Related project: tg-mtproto-rss</a> · <a href="https://websanya.github.io/station-suite/llms.txt">llms.txt</a></span>
+    </footer>
+  </div>
+  <script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,39 @@
+# station-companion-mcp.service — hardened systemd unit
+#
+# Install:
+#   install -Dm644 station-companion-mcp.service /etc/systemd/system/station-companion-mcp.service
+#   systemctl daemon-reload
+#   systemctl enable --now station-companion-mcp
+#
+# Note: set User=/Group= below if the companion should not run as root;
+# StateDirectory is then created and chowned to that user automatically.
+
+[Unit]
+Description=Station Companion MCP server
+Documentation=file:/etc/station-companion/companion.toml
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/station-companion/runtime.env
+ExecStart=/usr/local/bin/station-companion-mcp --config /etc/station-companion/companion.toml
+Restart=always
+RestartSec=3
+
+# State dir -> /var/lib/station-companion (matches ReadWritePaths below)
+StateDirectory=station-companion
+StateDirectoryMode=0750
+
+# --- hardening ---
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/station-companion
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

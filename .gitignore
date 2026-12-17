@@ -1,0 +1,13 @@
+/target/
+/vendor/
+*.db
+*.db-shm
+*.db-wal
+*.env
+.env*
+runtime.env
+session.json
+*.key
+*.pem
+*.crt
+.DS_Store

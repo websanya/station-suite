@@ -1,0 +1,159 @@
+#!/bin/sh
+# S99zstation-hw — SysV init wrapper for station-hw on embedded smart speakers.
+#
+# BusyBox/ash + rcS safe by design:
+#   - the real work runs in a supervisor re-exec'd via setsid in its own
+#     session; stdin/stdout/stderr are all detached (</dev/null >>log 2>&1),
+#     so the rcS boot chain can never hang on us
+#   - supervisor auto-restarts the child and exits cleanly on TERM/INT/HUP
+#   - log lives in /tmp only: zero periodic writes to /data
+#
+# Usage: S99zstation-hw {start|stop|restart|status}
+# (install as /etc/init.d/S99zstation-hw, chmod 755)
+
+PROG="station-hw"
+BIN="/data/opt/bin/station-hw"
+PROFILE="/data/opt/station-hw/profile.toml"
+ENVFILE="/data/opt/station-hw/runtime.env"
+
+LOG="/tmp/station-hw.log"
+SUP_PIDFILE="/tmp/station-hw.sup.pid"
+HW_PIDFILE="/tmp/station-hw.pid"
+LOG_MAX_BYTES=262144
+
+# --- optional runtime env (STATION_HW_TOKEN etc.) --------------------------
+# Read-only source of truth in /data; nothing here ever writes back to /data.
+if [ -f "$ENVFILE" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$ENVFILE"
+    set +a
+fi
+
+sup_pid()  { cat "$SUP_PIDFILE" 2>/dev/null; }
+child_pid() { cat "$HW_PIDFILE" 2>/dev/null; }
+
+# --- internal supervisor (re-exec'd as: setsid "$0" __sup) -----------------
+supervisor() {
+    CHILD_PID=""
+
+    stop_child() {
+        if [ -n "$CHILD_PID" ]; then
+            kill -TERM "$CHILD_PID" 2>/dev/null
+            wait "$CHILD_PID" 2>/dev/null
+        fi
+        rm -f "$SUP_PIDFILE" "$HW_PIDFILE"
+        exit 0
+    }
+
+    echo $$ > "$SUP_PIDFILE"
+    trap stop_child TERM INT HUP
+
+    while :; do
+        "$BIN" --profile "$PROFILE" \
+            --listen "${STATION_HW_LISTEN:-127.0.0.1:18120}" \
+            >>"$LOG" 2>&1 &
+        CHILD_PID=$!
+        echo "$CHILD_PID" > "$HW_PIDFILE"
+
+        # wait() is interrupted by TERM/INT -> stop_child trap runs
+        wait "$CHILD_PID"
+
+        # child exited on its own: brief pause, then restart (no hot loop)
+        CHILD_PID=""
+        sleep 2
+    done
+}
+
+# --- public commands -------------------------------------------------------
+start() {
+    s=$(sup_pid)
+    if [ -n "$s" ] && kill -0 "$s" 2>/dev/null; then
+        echo "$PROG: already running (supervisor $s)"
+        return 0
+    fi
+    rm -f "$SUP_PIDFILE" "$HW_PIDFILE"
+
+    # truncate oversized log before restart (tmp only)
+    if [ -f "$LOG" ]; then
+        sz=$(wc -c < "$LOG" 2>/dev/null)
+        [ -n "$sz" ] && [ "$sz" -gt "$LOG_MAX_BYTES" ] && : > "$LOG"
+    fi
+
+    if [ ! -x "$BIN" ]; then
+        echo "$PROG: missing executable $BIN" >&2
+        return 1
+    fi
+
+    # detached own session: rcS never holds or waits on our fds
+    setsid "$0" __sup </dev/null >>"$LOG" 2>&1 &
+
+    sleep 1
+    s=$(sup_pid)
+    c=$(child_pid)
+    if [ -n "$s" ] && kill -0 "$s" 2>/dev/null; then
+        echo "$PROG: started (supervisor $s, child ${c:-?})"
+        return 0
+    fi
+    echo "$PROG: failed to start, see $LOG" >&2
+    return 1
+}
+
+stop() {
+    s=$(sup_pid)
+    c=$(child_pid)
+    if [ -z "$s" ] && [ -z "$c" ]; then
+        echo "$PROG: not running"
+        rm -f "$SUP_PIDFILE" "$HW_PIDFILE"
+        return 0
+    fi
+
+    # supervisor traps TERM, kills the child itself, then exits
+    [ -n "$s" ] && kill -TERM "$s" 2>/dev/null
+
+    i=0
+    while [ "$i" -lt 5 ]; do
+        up=0
+        [ -n "$s" ] && kill -0 "$s" 2>/dev/null && up=1
+        [ -n "$c" ] && kill -0 "$c" 2>/dev/null && up=1
+        [ "$up" -eq 0 ] && break
+        sleep 1
+        i=$((i + 1))
+    done
+
+    # force-kill leftovers
+    [ -n "$c" ] && kill -0 "$c" 2>/dev/null && kill -KILL "$c" 2>/dev/null
+    [ -n "$s" ] && kill -0 "$s" 2>/dev/null && kill -KILL "$s" 2>/dev/null
+    rm -f "$SUP_PIDFILE" "$HW_PIDFILE"
+    echo "$PROG: stopped"
+    return 0
+}
+
+status() {
+    s=$(sup_pid)
+    c=$(child_pid)
+    if [ -n "$s" ] && kill -0 "$s" 2>/dev/null; then
+        if [ -n "$c" ] && kill -0 "$c" 2>/dev/null; then
+            echo "$PROG: running (supervisor $s, child $c)"
+            return 0
+        fi
+        echo "$PROG: supervisor $s up, child not running"
+        return 1
+    fi
+    echo "$PROG: stopped"
+    return 3
+}
+
+case "$1" in
+    start)   start ;;
+    stop)    stop ;;
+    restart) stop; start ;;
+    status)  status ;;
+    __sup)   supervisor ;;   # internal: do not call directly
+    *)
+        echo "usage: $0 {start|stop|restart|status}" >&2
+        exit 2
+        ;;
+esac
+
+exit 0
