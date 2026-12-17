@@ -1,0 +1,14 @@
+title = "station-suite betterleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Example configuration templates and synthetic unit-test tokens"
+paths = [
+  '''^config/companion\.example\.toml$''',
+  '''^crates/.+/src/.+\.rs$''',
+]
+regexes = [
+  '''(CHANGE_ME|replace-with-random|test-token|secret-token|deadbeef|123456:TEST)''',
+]

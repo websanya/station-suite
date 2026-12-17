@@ -1,0 +1,160 @@
+name: Deploy Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Published SemVer release tag to deploy (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  verify-release:
+    name: Verify Release Checksum & SLSA Provenance
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      release_tag: ${{ steps.validate.outputs.release_tag }}
+    steps:
+      - name: Validate release tag format & download verified binary
+        id: validate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer release tag: ${RELEASE_TAG}"
+            exit 1
+          fi
+          mkdir -p release-dist
+          gh release download "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "station-companion-mcp-x86_64-unknown-linux-gnu" \
+            --pattern "SHA256SUMS" \
+            --dir release-dist
+          (cd release-dist && sha256sum --ignore-missing -c SHA256SUMS)
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify SLSA build provenance attestation (public repos)
+        if: github.event.repository.private == false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh attestation verify "release-dist/station-companion-mcp-x86_64-unknown-linux-gnu" \
+            --owner "${GITHUB_REPOSITORY_OWNER}"
+
+  deploy:
+    name: Deploy to Production Host (manual gated)
+    runs-on: ubuntu-24.04
+    needs: [verify-release]
+    environment: production
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - name: Check required production environment secrets
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          missing=0
+          for var in VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing required production Environment secret: ${var}"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Download & re-verify release binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+        run: |
+          mkdir -p release-dist
+          gh release download "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "station-companion-mcp-x86_64-unknown-linux-gnu" \
+            --pattern "SHA256SUMS" \
+            --dir release-dist
+          (cd release-dist && sha256sum --ignore-missing -c SHA256SUMS)
+
+      - name: Re-verify SLSA build provenance attestation (public repos)
+        if: github.event.repository.private == false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh attestation verify "release-dist/station-companion-mcp-x86_64-unknown-linux-gnu" \
+            --owner "${GITHUB_REPOSITORY_OWNER}"
+
+      - name: Configure pinned SSH client
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "${VPS_SSH_KEY}" > ~/.ssh/deploy_key
+          printf '%s\n' "${VPS_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
+
+      - name: Upload, switch & verify healthz (with automatic rollback)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          HEALTHZ_URL: ${{ vars.HEALTHZ_URL || 'http://127.0.0.1:18105/healthz' }}
+          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+        run: |
+          SSH_OPTS=(-i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15 -p "${VPS_PORT}")
+          SCP_OPTS=(-i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15 -P "${VPS_PORT}")
+
+          scp "${SCP_OPTS[@]}" release-dist/station-companion-mcp-x86_64-unknown-linux-gnu "${VPS_USER}@${VPS_HOST}:/tmp/station-companion-mcp.new"
+
+          ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" "HEALTHZ_URL='${HEALTHZ_URL}' RELEASE_TAG='${RELEASE_TAG}' bash -s" <<'REMOTE'
+          set -euo pipefail
+          BIN="/usr/local/bin/station-companion-mcp"
+          SVC="station-companion-mcp"
+
+          if [ -f "${BIN}" ]; then
+            sudo cp -a "${BIN}" "${BIN}.prev"
+          fi
+          sudo install -m 0755 /tmp/station-companion-mcp.new "${BIN}"
+          rm -f /tmp/station-companion-mcp.new
+          sudo systemctl restart "${SVC}"
+
+          ok=0
+          for _ in $(seq 1 10); do
+            if curl -fsS --max-time 3 "${HEALTHZ_URL}" >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "${ok}" -ne 1 ]; then
+            echo "ERROR: ${SVC} failed ${HEALTHZ_URL} after ${RELEASE_TAG}; rolling back" >&2
+            sudo journalctl -u "${SVC}" -n 40 --no-pager >&2 || true
+            if [ -f "${BIN}.prev" ]; then
+              sudo mv "${BIN}.prev" "${BIN}"
+              sudo systemctl restart "${SVC}"
+            fi
+            exit 1
+          fi
+          echo "Deploy verified healthy: ${SVC} ${RELEASE_TAG}"
+          REMOTE
+
+      - name: Clean up SSH key material
+        if: always()
+        run: rm -rf ~/.ssh/deploy_key ~/.ssh/known_hosts

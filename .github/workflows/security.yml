@@ -4,44 +4,54 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
   schedule:
-    - cron: "17 4 * * 1"
+    - cron: "17 3 * * *"
+  workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  cargo-deny:
-    name: Cargo Deny (advisories, licenses, bans)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check
-
   secrets:
-    name: Secret Scan (Gitleaks)
-    runs-on: ubuntu-latest
+    name: Secret Scanning (BetterLeaks)
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
+      security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run BetterLeaks (digest-pinned)
+        run: |
+          IMAGE="ghcr.io/betterleaks/betterleaks@sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3"
+          if [ "${{ github.event_name }}" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            docker run --rm -v "${{ github.workspace }}:/repo" -w /repo "$IMAGE" \
+              git /repo -c /repo/.betterleaks.toml --log-opts="HEAD^1..HEAD^2" --no-banner --redact=100 --exit-code 1 \
+              -f sarif -r /repo/betterleaks.sarif
+          else
+            docker run --rm -v "${{ github.workspace }}:/repo" -w /repo "$IMAGE" \
+              git /repo -c /repo/.betterleaks.toml --no-banner --redact=100 --exit-code 1 \
+              -f sarif -r /repo/betterleaks.sarif
+          fi
 
-  workflow-audit:
-    name: Audit GitHub Actions (zizmor & actionlint)
-    runs-on: ubuntu-latest
+      - name: Upload BetterLeaks SARIF (public repos / non-fork PRs)
+        if: always() && hashFiles('betterleaks.sarif') != '' && github.event.repository.private == false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: betterleaks.sarif
+          category: betterleaks
+
+  rust-supply-chain:
+    name: Rust SCA & Policy (cargo-audit, cargo-deny, OSV)
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       security-events: write
@@ -50,17 +60,192 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-audit
+
+      - name: cargo-audit (RustSec)
+        run: cargo audit --ignore RUSTSEC-2026-0543
+
+      - name: cargo-deny (advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          arguments: --all-features
+
+      - name: Run OSV-Scanner (digest-pinned, Cargo.lock)
+        run: |
+          IMAGE="ghcr.io/google/osv-scanner@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde"
+          docker run --rm -v "${{ github.workspace }}:/repo" -w /repo "$IMAGE" \
+            scan source --config /repo/osv-scanner.toml --format sarif --output /repo/osv.sarif --lockfile /repo/Cargo.lock
+
+      - name: Upload OSV-Scanner SARIF (public repos / non-fork PRs)
+        if: always() && hashFiles('osv.sarif') != '' && github.event.repository.private == false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: osv.sarif
+          category: osv-scanner
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: rust
+            build-mode: none
+          - language: actions
+            build-mode: none
+          - language: javascript-typescript
+            build-mode: none
+          - language: python
+            build-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          category: "/language:${{ matrix.language }}"
+          upload: ${{ github.event.repository.private == false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'always' || 'never' }}
+
+  semgrep:
+    name: SAST (Semgrep OSS)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Semgrep OSS (digest-pinned, no login)
+        run: |
+          IMAGE="semgrep/semgrep@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062"
+          docker run --rm -v "${{ github.workspace }}:/src" -w /src "$IMAGE" \
+            semgrep scan --oss-only --metrics=off \
+            --config p/rust \
+            --config p/javascript \
+            --config p/python \
+            --config p/xss \
+            --config p/security-audit \
+            --sarif --output /src/semgrep.sarif \
+            --error /src
+
+      - name: Drop nosemgrep-suppressed findings from SARIF
+        if: always() && hashFiles('semgrep.sarif') != ''
+        run: |
+          before=$(jq '[.runs[]?.results[]?] | length' semgrep.sarif)
+          jq '(.runs[] | select(.results != null) | .results) |= map(select(any(.suppressions[]?; .kind == "inSource") | not))' semgrep.sarif > semgrep.filtered.sarif
+          after=$(jq '[.runs[]?.results[]?] | length' semgrep.filtered.sarif)
+          echo "semgrep.sarif: $before result(s) before filter, $after after dropping suppressed"
+          mv semgrep.filtered.sarif semgrep.sarif
+
+      - name: Upload Semgrep SARIF (public repos / non-fork PRs)
+        if: always() && hashFiles('semgrep.sarif') != '' && github.event.repository.private == false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep-oss
+
+  python-sast:
+    name: Python SAST (Bandit)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Run Bandit SAST (-ll)
+        run: |
+          python3 -m pip install --no-cache-dir 'bandit[sarif]==1.9.4'
+          bandit -ll -f sarif -o bandit.sarif -r scripts
+
+      - name: Upload Bandit SARIF (public repos / non-fork PRs)
+        if: always() && hashFiles('bandit.sarif') != '' && github.event.repository.private == false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: bandit.sarif
+          category: bandit
+
+  workflow-audit:
+    name: GitHub Actions Security Audit (zizmor & actionlint)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Audit workflows with zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          online-audits: false
+          min-severity: medium
 
       - name: Run actionlint
         run: |
           bash <(curl -sSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
           ./actionlint
 
+  trivy-fs:
+    name: Trivy Filesystem & Config Scan
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scan repo configs and lockfiles (Trivy fs)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: sarif
+          output: trivy-fs.sarif
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          hide-progress: true
+
+      - name: Upload Trivy SARIF (public repos / non-fork PRs)
+        if: always() && hashFiles('trivy-fs.sarif') != '' && github.event.repository.private == false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
   scorecard:
     name: OpenSSF Scorecard
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
     permissions:
       security-events: write
       id-token: write
@@ -75,3 +260,10 @@ jobs:
           results_file: results.sarif
           results_format: sarif
           publish_results: false
+
+      - name: Upload Scorecard SARIF
+        if: always() && hashFiles('results.sarif') != '' && github.event.repository.private == false
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: results.sarif
+          category: scorecard
