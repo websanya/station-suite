@@ -8,7 +8,7 @@ mod store;
 mod telegram;
 mod weather;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,7 @@ struct AppState {
     metrics: Arc<MetricsRegistry>,
     started: Instant,
     ready: AtomicBool,
+    scheduler_last_tick_secs: AtomicU64,
     /// Fix #1: Bearer-токен /mcp, обязательный из env `COMPANION_MCP_TOKEN`.
     mcp_token: String,
 }
@@ -91,7 +92,18 @@ async fn status_json(State(st): State<Arc<AppState>>) -> String {
 
 async fn metrics_handler(State(st): State<Arc<AppState>>) -> String {
     st.metrics.increment_counter("metrics_scrapes_total", 1);
-    st.metrics.render_prometheus()
+    let age = st
+        .started
+        .elapsed()
+        .as_secs()
+        .saturating_sub(st.scheduler_last_tick_secs.load(Ordering::Relaxed));
+    let mut out = st.metrics.render_prometheus();
+    out.push_str(
+        "# HELP scheduler_last_tick_age_seconds Seconds since the reminder scheduler last completed a tick.\n\
+         # TYPE scheduler_last_tick_age_seconds gauge\n",
+    );
+    out.push_str(&format!("scheduler_last_tick_age_seconds {age}\n"));
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -630,6 +642,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         metrics: MetricsRegistry::new(SERVICE, VERSION, option_env!("GIT_SHA").unwrap_or("dev")),
         started: Instant::now(),
         ready: AtomicBool::new(true),
+        scheduler_last_tick_secs: AtomicU64::new(0),
         mcp_token,
     });
 
@@ -668,6 +681,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(e) = fire_due_reminders(&st).await {
                     tracing::warn!("reminder tick: {e}");
                 }
+                st.scheduler_last_tick_secs
+                    .store(st.started.elapsed().as_secs(), Ordering::Relaxed);
             }
         });
     }
@@ -717,6 +732,7 @@ mod tests {
             metrics: MetricsRegistry::new(SERVICE, VERSION, "test"),
             started: Instant::now(),
             ready: AtomicBool::new(true),
+            scheduler_last_tick_secs: AtomicU64::new(0),
             mcp_token: TEST_MCP_TOKEN.to_string(),
         })
     }
@@ -953,6 +969,7 @@ impl AppState {
             metrics: MetricsRegistry::new(SERVICE, VERSION, "test"),
             started: Instant::now(),
             ready: AtomicBool::new(true),
+            scheduler_last_tick_secs: AtomicU64::new(0),
             mcp_token: "test-token".to_string(),
         }
     }
