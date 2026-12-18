@@ -185,7 +185,7 @@ jobs:
 
       - name: Initialize CodeQL
         if: (matrix.language == 'rust' && needs.changes.outputs.rust == 'true') || (matrix.language == 'actions' && needs.changes.outputs.workflows == 'true') || (matrix.language == 'javascript-typescript' && needs.changes.outputs.js == 'true') || (matrix.language == 'python' && needs.changes.outputs.python == 'true')
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
