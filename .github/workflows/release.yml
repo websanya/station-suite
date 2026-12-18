@@ -7,10 +7,15 @@ on:
 
 permissions: {}
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+
 jobs:
   build-and-release:
     name: Build, SBOM, Attest & Release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: write
@@ -27,9 +32,14 @@ jobs:
           targets: aarch64-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-release-v1
 
-      - name: Install cargo-auditable and cargo-cyclonedx
-        run: cargo install --locked cargo-auditable cargo-cyclonedx
+      - name: Install cargo-auditable and cargo-cyclonedx (pre-built)
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-auditable,cargo-cyclonedx
+          fallback: none
 
       - name: Build auditable release binaries
         env:
