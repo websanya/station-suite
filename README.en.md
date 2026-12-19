@@ -54,6 +54,12 @@ Release archives ship with `SHA256SUMS`, a CycloneDX SBOM (`station-suite.cdx.js
 gh attestation verify station-hw-aarch64-unknown-linux-musl --repo websanya/station-suite
 ```
 
+## Other projects
+
+- [tonearm](https://websanya.github.io/tonearm/): headless Apple Music daemon in Rust (HTTP/MP3, REST/SSE, MCP, fast voice webhook for `quasar-bridge`)
+- [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/): passive Rust MTProto Telegram-to-RSS 2.0 bridge with SOCKS5
+- [All projects by websanya](https://websanya.github.io/)
+
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or Apache-2.0 at your option.

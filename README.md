@@ -54,6 +54,12 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
 gh attestation verify station-hw-aarch64-unknown-linux-musl --repo websanya/station-suite
 ```
 
+## Другие проекты автора
+
+- [tonearm](https://websanya.github.io/tonearm/ru/): headless-демон Apple Music на Rust (HTTP/MP3, REST/SSE, MCP, быстрый voice-webhook для `quasar-bridge`)
+- [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/ru/): пассивный Rust MTProto-мост из закрытых Telegram-каналов в RSS 2.0 с SOCKS5
+- [Все проекты websanya](https://websanya.github.io/ru/)
+
 ## Лицензия
 
 Двойная лицензия [MIT](LICENSE-MIT) или Apache-2.0 на ваш выбор.
