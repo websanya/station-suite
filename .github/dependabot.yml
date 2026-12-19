@@ -4,13 +4,32 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
+      semver-major-days: 21
+    groups:
+      sqlite-time:
+        patterns:
+          - "rusqlite"
+          - "libsqlite3-sys"
+          - "jiff*"
+      cargo-patch:
+        update-types:
+          - "patch"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "ci(deps)"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
