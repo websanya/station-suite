@@ -477,7 +477,7 @@ async fn jsonrpc_response(req: &Value, st: &Arc<AppState>) -> (StatusCode, Optio
 async fn mcp_handler(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: String,
+    payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     st.metrics.increment_counter("mcp_requests_total", 1);
 
@@ -492,8 +492,8 @@ async fn mcp_handler(
             .into_response();
     }
 
-    let req: Value = match serde_json::from_str(&body) {
-        Ok(v) => v,
+    let req = match payload {
+        Ok(Json(v)) => v,
         Err(_) => {
             return (
                 StatusCode::OK,
@@ -703,7 +703,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/readyz", get(readyz))
         .route("/status.json", get(status_json))
         .route("/metrics", get(metrics_handler))
-        .route("/mcp", post(mcp_handler))
+        .route(
+            "/mcp",
+            post(mcp_handler).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .with_state(Arc::clone(&state));
 
     let listen = state.cfg.listen.clone();
@@ -800,7 +803,9 @@ mod tests {
         let resp = mcp_handler(
             State(Arc::clone(&st)),
             auth_headers("Bearer test-token"),
-            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+            Ok(Json(
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            )),
         )
         .await
         .into_response();
@@ -831,19 +836,23 @@ mod tests {
     #[tokio::test]
     async fn mcp_bearer_enforced_case_insensitively() {
         let st = test_state();
-        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_string();
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
 
         // Нет заголовка -> 401.
-        let resp = mcp_handler(State(Arc::clone(&st)), HeaderMap::new(), body.clone())
-            .await
-            .into_response();
+        let resp = mcp_handler(
+            State(Arc::clone(&st)),
+            HeaderMap::new(),
+            Ok(Json(body.clone())),
+        )
+        .await
+        .into_response();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
         // Неверный токен -> 401.
         let resp = mcp_handler(
             State(Arc::clone(&st)),
             auth_headers("Bearer wrong"),
-            body.clone(),
+            Ok(Json(body.clone())),
         )
         .await
         .into_response();
@@ -853,7 +862,7 @@ mod tests {
         let resp = mcp_handler(
             State(Arc::clone(&st)),
             auth_headers("bearer test-token"),
-            body.clone(),
+            Ok(Json(body.clone())),
         )
         .await
         .into_response();
@@ -862,7 +871,7 @@ mod tests {
         let resp = mcp_handler(
             State(Arc::clone(&st)),
             auth_headers("Bearer test-token"),
-            body,
+            Ok(Json(body)),
         )
         .await
         .into_response();

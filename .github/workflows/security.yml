@@ -256,7 +256,7 @@ jobs:
 
       - name: Run Bandit SAST (-ll)
         run: |
-          python3 -m pip install --no-cache-dir 'bandit[sarif]==1.9.4'
+          python3 -m pip install --no-cache-dir --require-hashes -r .github/requirements-bandit.txt
           bandit -ll -f sarif -o bandit.sarif -r scripts
 
       - name: Upload Bandit SARIF (public repos / non-fork PRs)
