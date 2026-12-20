@@ -6,7 +6,7 @@
 - Not affiliated with or endorsed by Yandex; codenames cucumber and plum refer to rooted Linux smart speaker hardware.
 - Assumes root shell access already exists on the speaker; ships no rooting guides, firmware dumps, or vendor audio files.
 - Third-party tools (bt-proxy, shairport-sync, nqptp) are not bundled.
-- Release version `0.1.0`, last updated `2026-12-17`.
+- Release version `0.2.0`, last updated `2026-12-20`.
 
 ## Project pages
 - [station-suite landing (EN)](https://websanya.github.io/station-suite/): Overview, hardware matrix, build commands, and FAQ

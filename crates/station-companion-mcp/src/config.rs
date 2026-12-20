@@ -4,6 +4,7 @@
 //! (`RSS_BRIDGE_TOKEN`, `STATION_HW_TOKEN`, `COMPANION_MCP_TOKEN`, а также
 //! env-имя из `telegram_bot_token_env`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -68,6 +69,9 @@ pub struct CompanionConfig {
     #[allow(dead_code)]
     pub snapcast_rpc_url: Option<String>,
     pub station_hw_url: Option<String>,
+    /// Мультистанция: алиас -> URL station-hw.
+    #[serde(default)]
+    pub station_hw_urls: BTreeMap<String, String>,
     #[cfg_attr(not(feature = "telegram"), allow(dead_code))]
     pub telegram_proxy_url: Option<String>,
 
@@ -123,12 +127,88 @@ impl CompanionConfig {
         token_from_env(STATION_HW_TOKEN_ENV)
     }
 
+    /// Решает, какие URL station-hw целевые для запроса.
+    ///
+    /// `requested` - алиас из пути, query или аргументов инструмента:
+    /// - `Some("all")` (регистронезависимо) - все настроенные станции;
+    /// - `Some(alias)` - URL одной станции из `station_hw_urls`;
+    /// - `None` или пустая строка - legacy `station_hw_url`, а если его нет,
+    ///   то все станции из `station_hw_urls`.
+    pub fn resolve_station_hw_targets(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            let alias = raw.to_lowercase();
+            if matches!(alias.as_str(), "all" | "все" | "обе") {
+                let targets =
+                    collect_station_targets(&self.station_hw_urls, self.station_hw_url.as_deref());
+                if targets.is_empty() {
+                    return Err("no station_hw_url configured".into());
+                }
+                return Ok(targets);
+            }
+            let found = self
+                .station_hw_urls
+                .iter()
+                .find(|(key, _)| key.trim().to_lowercase() == alias);
+            if let Some((_, url)) = found {
+                let url = url.trim().trim_end_matches('/');
+                if url.is_empty() {
+                    return Err(format!("unknown station alias: {alias}"));
+                }
+                return Ok(vec![url.to_string()]);
+            }
+            return Err(format!("unknown station alias: {alias}"));
+        }
+        // Без алиаса: legacy-одиночная станция или все станции из map.
+        if let Some(url) = self
+            .station_hw_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            return Ok(vec![url.trim_end_matches('/').to_string()]);
+        }
+        let targets = collect_station_targets(&self.station_hw_urls, None);
+        if targets.is_empty() {
+            return Err("station_hw_url not configured".into());
+        }
+        Ok(targets)
+    }
+
+    /// Все настроенные URL station-hw без дублей: сначала `station_hw_urls`
+    /// (в порядке ключей), затем legacy `station_hw_url`. Хвостовые слеши
+    /// срезаны, пустые значения отброшены.
+    pub fn broadcast_station_hw_targets(&self) -> Vec<String> {
+        collect_station_targets(&self.station_hw_urls, self.station_hw_url.as_deref())
+    }
+
     pub fn weather_targets(&self) -> Vec<String> {
         if !self.weather_station_urls.is_empty() {
             return self.weather_station_urls.clone();
         }
-        self.station_hw_url.clone().into_iter().collect()
+        self.broadcast_station_hw_targets()
     }
+}
+
+/// Собирает непустые URL station-hw без дублей: сначала значения map (в порядке
+/// ключей BTreeMap), затем одиночный legacy URL. Хвостовые слеши срезаны.
+fn collect_station_targets(map: &BTreeMap<String, String>, single: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for url in map.values() {
+        let trimmed = url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() && !out.iter().any(|e| e == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if let Some(single) = single.map(str::trim) {
+        let trimmed = single.trim_end_matches('/');
+        if !trimmed.is_empty() && !out.iter().any(|e| e == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -143,5 +223,128 @@ mod tests {
         assert_eq!(cfg.telegram_bot_token_env, "TELEGRAM_BOT_TOKEN");
         assert!(cfg.feeds.is_empty());
         assert!(cfg.contacts.is_empty());
+    }
+
+    #[test]
+    fn station_hw_urls_defaults_to_empty_map() {
+        let cfg = CompanionConfig::from_toml("").unwrap();
+        assert!(cfg.station_hw_urls.is_empty());
+    }
+
+    #[test]
+    fn legacy_single_url_backwards_compatible() {
+        let cfg =
+            CompanionConfig::from_toml("station_hw_url = \"http://192.0.2.10:8090/\"\n").unwrap();
+        assert_eq!(
+            cfg.station_hw_url.as_deref(),
+            Some("http://192.0.2.10:8090/")
+        );
+        // Хвостовой слэш срезается, одиночный URL резолвится без алиаса.
+        assert_eq!(
+            cfg.resolve_station_hw_targets(None).unwrap(),
+            vec!["http://192.0.2.10:8090".to_string()]
+        );
+        assert_eq!(
+            cfg.resolve_station_hw_targets(Some("")).unwrap(),
+            vec!["http://192.0.2.10:8090".to_string()]
+        );
+    }
+
+    #[test]
+    fn alias_lookup_is_case_insensitive() {
+        let cfg = CompanionConfig::from_toml(
+            "station_hw_urls = { kitchen = \"http://192.0.2.11:8090\", living = \"http://192.0.2.12:8090/\" }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.resolve_station_hw_targets(Some("kitchen")).unwrap(),
+            vec!["http://192.0.2.11:8090".to_string()]
+        );
+        assert_eq!(
+            cfg.resolve_station_hw_targets(Some("  LiViNg ")).unwrap(),
+            vec!["http://192.0.2.12:8090".to_string()]
+        );
+    }
+
+    #[test]
+    fn unknown_alias_returns_error() {
+        let cfg = CompanionConfig::from_toml(
+            "station_hw_urls = { kitchen = \"http://192.0.2.11:8090\" }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.resolve_station_hw_targets(Some("bedroom")).unwrap_err(),
+            "unknown station alias: bedroom"
+        );
+    }
+
+    #[test]
+    fn all_targets_dedup_map_first() {
+        let cfg = CompanionConfig::from_toml(
+            "station_hw_urls = { a = \"http://192.0.2.11:8090\", b = \"http://192.0.2.12:8090/\" }\nstation_hw_url = \"http://192.0.2.11:8090\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.resolve_station_hw_targets(Some("all")).unwrap(),
+            vec![
+                "http://192.0.2.11:8090".to_string(),
+                "http://192.0.2.12:8090".to_string(),
+            ]
+        );
+        // "ALL" регистронезависим.
+        assert_eq!(
+            cfg.resolve_station_hw_targets(Some("ALL")).unwrap().len(),
+            2
+        );
+        // Пустой конфиг: "all" дает ошибку.
+        let empty = CompanionConfig::from_toml("").unwrap();
+        assert_eq!(
+            empty.resolve_station_hw_targets(Some("all")).unwrap_err(),
+            "no station_hw_url configured"
+        );
+    }
+
+    #[test]
+    fn broadcast_targets_dedup_across_map_and_single() {
+        let cfg = CompanionConfig::from_toml(
+            "station_hw_urls = { a = \"http://192.0.2.11:8090\", b = \"http://192.0.2.12:8090\" }\nstation_hw_url = \"http://192.0.2.12:8090/\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.broadcast_station_hw_targets(),
+            vec![
+                "http://192.0.2.11:8090".to_string(),
+                "http://192.0.2.12:8090".to_string(),
+            ]
+        );
+        // Ничего не настроено: пустой вектор.
+        assert!(CompanionConfig::from_toml("")
+            .unwrap()
+            .broadcast_station_hw_targets()
+            .is_empty());
+    }
+
+    #[test]
+    fn weather_targets_falls_back_to_broadcast() {
+        let cfg = CompanionConfig::from_toml(
+            "station_hw_urls = { a = \"http://192.0.2.11:8090\" }\nstation_hw_url = \"http://192.0.2.12:8090\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.weather_targets(),
+            vec![
+                "http://192.0.2.11:8090".to_string(),
+                "http://192.0.2.12:8090".to_string(),
+            ]
+        );
+        // Явные weather_station_urls приоритетнее fallback.
+        let cfg2 = CompanionConfig::from_toml(
+            "weather_station_urls = [\"http://192.0.2.20:8090\"]\nstation_hw_url = \"http://192.0.2.21:8090\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg2.weather_targets(),
+            vec!["http://192.0.2.20:8090".to_string()]
+        );
     }
 }

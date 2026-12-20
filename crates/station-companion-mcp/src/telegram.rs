@@ -252,17 +252,14 @@ struct TgChat {
     id: i64,
 }
 
-/// Soft cyan/blue pager pulse to the station hardware endpoint.
-/// Best-effort: failures are logged redacted and swallowed.
+/// Soft cyan/blue pager pulse to every configured station-hw endpoint.
+/// Best-effort: one unreachable station is logged redacted and does not
+/// block the pulse to the other stations.
 async fn fire_led_pulse(hw_client: &reqwest::Client, cfg: &CompanionConfig) {
-    let Some(base_url) = cfg
-        .station_hw_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-    else {
+    let targets = cfg.broadcast_station_hw_targets();
+    if targets.is_empty() {
         return;
-    };
+    }
 
     let command = DeviceCommand::Led(LedRequest {
         target: LedTarget::Ring,
@@ -272,21 +269,30 @@ async fn fire_led_pulse(hw_client: &reqwest::Client, cfg: &CompanionConfig) {
         pulse: true,
     });
 
-    let url = format!("{}/v1/command", base_url.trim_end_matches('/'));
-    let mut req = hw_client
-        .post(&url)
-        .timeout(Duration::from_secs(8))
-        .json(&command);
-    if let Some(tok) = cfg.station_hw_token() {
-        req = req.bearer_auth(tok);
+    let tok = cfg.station_hw_token();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, base_url) in targets.into_iter().enumerate() {
+        let client = hw_client.clone();
+        let tok = tok.clone();
+        let cmd = command.clone();
+        set.spawn(async move {
+            let url = format!("{}/v1/command", base_url.trim_end_matches('/'));
+            let mut req = client.post(&url).timeout(Duration::from_secs(4)).json(&cmd);
+            if let Some(t) = tok.as_deref() {
+                req = req.bearer_auth(t);
+            }
+            match req.send().await {
+                Ok(r) if r.status().is_success() => {}
+                Ok(r) => {
+                    warn!(station_idx = idx, status = %r.status(), "pager LED pulse rejected by station hw")
+                }
+                Err(e) => {
+                    warn!(station_idx = idx, error = %e.without_url(), "pager LED pulse failed")
+                }
+            }
+        });
     }
-    let result = req.send().await;
-
-    match result {
-        Ok(r) if r.status().is_success() => {}
-        Ok(r) => warn!(status = %r.status(), "pager LED pulse rejected by station hw"),
-        Err(e) => warn!(error = %e.without_url(), "pager LED pulse failed"),
-    }
+    while set.join_next().await.is_some() {}
 }
 
 /// Long-polls `getUpdates` forever, dispatching whitelisted messages.

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0] - 2026-12-20
+
+### Added
+- Multi-station routing in `station-companion-mcp`: configure `[station_hw_urls]` aliases, point speakers to `POST /mcp/{station}` (or `?station=<alias>`), and pass optional `station` (`<alias>` or `"all"`) to `station_control` (defaults to the calling speaker).
+- Best-effort broadcast of reminder and Telegram pager LED pulses across all configured speakers so one offline speaker never blocks the other.
+- `weather_targets()` now falls back to deduplicated `station_hw_urls` plus `station_hw_url` when `weather_station_urls` is empty.
+
 ## [0.1.1] - 2026-12-18
 
 ### Added

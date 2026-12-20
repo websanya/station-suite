@@ -15,6 +15,14 @@ db_path = "/var/lib/station-companion/companion.db"
 # Default station-hw control endpoint (loopback or WireGuard address)
 station_hw_url = "http://127.0.0.1:18120"
 
+# Multi-station map: point each speaker's MCP URL to /mcp/<alias>
+# (for example, http://127.0.0.1:18105/mcp/living and /mcp/bedroom).
+# station_control targets the calling speaker by default, or "all" / another alias.
+# Reminder and pager LED pulses broadcast best-effort to every configured speaker.
+# [station_hw_urls]
+# living = "http://192.0.2.10:18120"
+# bedroom = "http://192.0.2.11:18120"
+
 # Ambient weather + AQI screen sync (Open-Meteo, 20s clock / 5s temp / 5s feels-like / 5s AQI)
 weather_station_urls = ["http://127.0.0.1:18120"]
 weather_default_lat = 51.5074

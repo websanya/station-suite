@@ -8,16 +8,19 @@ mod store;
 mod telegram;
 mod weather;
 
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use station_protocol::{DeviceCommand, LedRequest, LedTarget, Priority, Rgb};
 use station_telemetry::{HealthSnapshot, MetricsRegistry, TelemetryConfig};
@@ -26,6 +29,7 @@ const SERVICE: &str = "station-companion-mcp";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MCP_TOKEN_ENV: &str = "COMPANION_MCP_TOKEN";
 const TICK: Duration = Duration::from_secs(8);
+const HW_FANOUT_TIMEOUT: Duration = Duration::from_secs(4);
 #[cfg(test)]
 const TOOL_NAMES: [&str; 10] = [
     "news_digest",
@@ -145,7 +149,23 @@ fn tool(name: &str, description: &str, schema: Value) -> Value {
     json!({"name": name, "description": description, "inputSchema": schema})
 }
 
-fn tools_list() -> Value {
+fn tools_list(cfg: &config::CompanionConfig) -> Value {
+    let station_prop = if cfg.station_hw_urls.is_empty() {
+        json!({"type": "string", "description": "Алиас колонки из station_hw_urls или 'all' (по умолчанию вызывающая колонка)"})
+    } else {
+        let mut allowed: Vec<String> = cfg
+            .station_hw_urls
+            .keys()
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        allowed.push("all".to_string());
+        json!({
+            "type": "string",
+            "enum": allowed,
+            "description": "Алиас колонки или 'all' (также принимаются 'все' и 'обе'); по умолчанию вызывающая колонка"
+        })
+    };
     json!({"tools": [
         tool("news_digest", "Сводка новостей из фидов companion-контура",
              json!({"type": "object", "properties": {"rubric": {"type": "string"}}})),
@@ -168,7 +188,10 @@ fn tools_list() -> Value {
                  "alias": {"type": "string"}, "text": {"type": "string"}},
                 "required": ["alias", "text"]})),
         tool("station_control", "Отправить команду на станцию (station-hw)",
-             json!({"type": "object", "properties": {"command": {"type": "object"}}, "required": ["command"]})),
+             json!({"type": "object", "properties": {
+                 "command": {"type": "object"},
+                 "station": station_prop},
+                "required": ["command"]})),
         tool("weather_details", "Подробная погода сейчас: температура, ощущается, ветер, давление в мм рт. ст., осадки на 12 ч и качество воздуха (AQI/PM2.5)",
              json!({"type": "object", "properties": {}})),
         tool("morning_briefing", "Утренний брифинг одной фразой: погода и воздух, ближайшие напоминания и главные новости",
@@ -188,7 +211,39 @@ fn pct_encode(s: &str) -> String {
     out
 }
 
-async fn dispatch(st: &Arc<AppState>, name: &str, args: &Value) -> Result<String, String> {
+/// Отправляет DeviceCommand на одну станцию station-hw и возвращает текст
+/// тела ответа. На не-2xx статусе возвращает Err со статусом и телом.
+async fn send_device_command(
+    client: &reqwest::Client,
+    token: Option<&str>,
+    base: &str,
+    cmd: &DeviceCommand,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut req = client
+        .post(format!("{}/v1/command", base.trim_end_matches('/')))
+        .timeout(timeout)
+        .json(cmd);
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
+    }
+    // Fix #2: without_url() - токен station-hw не течет в ошибки.
+    let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if status.is_success() {
+        Ok(body)
+    } else {
+        Err(format!("station-hw {status}: {body}"))
+    }
+}
+
+async fn dispatch(
+    st: &Arc<AppState>,
+    name: &str,
+    args: &Value,
+    caller_station: Option<&str>,
+) -> Result<String, String> {
     // Fix #2: все reqwest-ошибки редуцируются через without_url(), чтобы
     // TELEGRAM_BOT_TOKEN (и прочие секреты в URL) не текли в логи/ответы.
     match name {
@@ -329,33 +384,91 @@ async fn dispatch(st: &Arc<AppState>, name: &str, args: &Value) -> Result<String
             }
         }
         "station_control" => {
-            let base = st
-                .cfg
-                .station_hw_url
-                .as_deref()
-                .ok_or("station_hw_url not configured")?;
             let cmd_value = args
                 .get("command")
                 .cloned()
                 .ok_or("command object required")?;
             let cmd: DeviceCommand =
                 serde_json::from_value(cmd_value).map_err(|e| e.to_string())?;
-            let mut req = st
-                .client
-                .post(format!("{base}/v1/command"))
-                .timeout(TICK)
-                .json(&cmd);
-            if let Some(tok) = st.cfg.station_hw_token() {
-                req = req.bearer_auth(tok);
+            // Алиас "station" в аргументах приоритетнее вызывающего алиаса
+            // (путь/query); пустая строка откатывается к вызывающему.
+            let target = args
+                .get("station")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or(caller_station);
+            let targets = st.cfg.resolve_station_hw_targets(target)?;
+            let tok = st.cfg.station_hw_token();
+            if targets.len() == 1 {
+                // Одиночная станция: старое поведение - тело или "ok".
+                let body = send_device_command(&st.client, tok.as_deref(), &targets[0], &cmd, TICK)
+                    .await?;
+                return Ok(if body.is_empty() { "ok".into() } else { body });
             }
-            let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            if status.is_success() {
-                Ok(if body.is_empty() { "ok".into() } else { body })
-            } else {
-                Err(format!("station-hw {status}: {body}"))
+            // Несколько станций: параллельная рассылка с коротким таймаутом,
+            // чтобы офлайн-пир не блокировал остальные. Внутренние URL не отдаем LLM.
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, base) in targets.iter().enumerate() {
+                let client = st.client.clone();
+                let tok = tok.clone();
+                let base = base.clone();
+                let cmd = cmd.clone();
+                set.spawn(async move {
+                    let res = send_device_command(
+                        &client,
+                        tok.as_deref(),
+                        &base,
+                        &cmd,
+                        HW_FANOUT_TIMEOUT,
+                    )
+                    .await;
+                    (idx, res)
+                });
             }
+            let mut outcomes: Vec<(usize, Result<String, String>)> = Vec::new();
+            while let Some(joined) = set.join_next().await {
+                if let Ok(item) = joined {
+                    outcomes.push(item);
+                }
+            }
+            outcomes.sort_by_key(|(idx, _)| *idx);
+            let mut results = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+            let mut ok_count = 0usize;
+            for (idx, outcome) in outcomes {
+                match outcome {
+                    Ok(body) => {
+                        ok_count += 1;
+                        results.push(json!({
+                            "index": idx,
+                            "ok": true,
+                            "response": body,
+                        }));
+                    }
+                    Err(e) => {
+                        tracing::warn!(station_idx = idx, error = %e, "station_control target failed");
+                        errors.push(e.clone());
+                        results.push(json!({
+                            "index": idx,
+                            "ok": false,
+                            "error": e,
+                        }));
+                    }
+                }
+            }
+            if ok_count == 0 {
+                return Err(format!(
+                    "station_control: ни одна из {} станций не ответила: {}",
+                    targets.len(),
+                    errors.join("; ")
+                ));
+            }
+            Ok(json!({
+                "stations_total": targets.len(),
+                "stations_ok": ok_count,
+                "results": results,
+            })
+            .to_string())
         }
         "weather_details" => {
             let report = weather::resolve_default_weather_report(&st.client, &st.cfg).await?;
@@ -397,10 +510,10 @@ async fn dispatch(st: &Arc<AppState>, name: &str, args: &Value) -> Result<String
     }
 }
 
-async fn call_tool(st: &Arc<AppState>, params: &Value) -> Value {
+async fn call_tool(st: &Arc<AppState>, params: &Value, caller_station: Option<&str>) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
-    match dispatch(st, name, &args).await {
+    match dispatch(st, name, &args, caller_station).await {
         Ok(text) => json!({"content": [{"type": "text", "text": text}], "isError": false}),
         Err(msg) => json!({"content": [{"type": "text", "text": msg}], "isError": true}),
     }
@@ -411,7 +524,11 @@ async fn call_tool(st: &Arc<AppState>, params: &Value) -> Value {
 /// - notification (нет `id`) -> 202 Accepted, пустое тело;
 /// - `ping` -> `{}`;
 /// - `tools/call` без `name` -> -32602 (invalid params).
-async fn jsonrpc_response(req: &Value, st: &Arc<AppState>) -> (StatusCode, Option<Value>) {
+async fn jsonrpc_response(
+    req: &Value,
+    st: &Arc<AppState>,
+    caller_station: Option<&str>,
+) -> (StatusCode, Option<Value>) {
     if req.is_array() {
         return (
             StatusCode::OK,
@@ -446,7 +563,7 @@ async fn jsonrpc_response(req: &Value, st: &Arc<AppState>) -> (StatusCode, Optio
             "capabilities": {"tools": {}},
             "serverInfo": {"name": SERVICE, "version": VERSION},
         }),
-        "tools/list" => tools_list(),
+        "tools/list" => tools_list(&st.cfg),
         "ping" => json!({}),
         "tools/call" => {
             if params.get("name").and_then(Value::as_str).is_none() {
@@ -459,7 +576,7 @@ async fn jsonrpc_response(req: &Value, st: &Arc<AppState>) -> (StatusCode, Optio
                     )),
                 );
             }
-            call_tool(st, &params).await
+            call_tool(st, &params, caller_station).await
         }
         _ => {
             return (
@@ -474,11 +591,20 @@ async fn jsonrpc_response(req: &Value, st: &Arc<AppState>) -> (StatusCode, Optio
     )
 }
 
-async fn mcp_handler(
-    State(st): State<Arc<AppState>>,
+/// Query-параметры для /mcp: опциональный алиас станции (?station=...).
+#[derive(Deserialize)]
+struct StationQuery {
+    station: Option<String>,
+}
+
+/// Общая логика для /mcp и /mcp/{station}: проверка Bearer, разбор тела,
+/// JSON-RPC. `caller_station` - алиас станции из пути или query (или None).
+async fn handle_mcp_request(
+    st: Arc<AppState>,
     headers: HeaderMap,
     payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
-) -> impl IntoResponse {
+    caller_station: Option<&str>,
+) -> Response {
     st.metrics.increment_counter("mcp_requests_total", 1);
 
     // Fix #1: constant-time проверка Bearer-токена ВСЕГДА (token гарантированно
@@ -502,7 +628,7 @@ async fn mcp_handler(
                 .into_response()
         }
     };
-    let (status, payload) = jsonrpc_response(&req, &st).await;
+    let (status, payload) = jsonrpc_response(&req, &st, caller_station).await;
     st.metrics.increment_counter("mcp_responses_total", 1);
     match payload {
         Some(v) => (status, Json(v)).into_response(),
@@ -510,43 +636,112 @@ async fn mcp_handler(
     }
 }
 
+/// Legacy endpoint `POST /mcp`: алиас станции можно передать через `?station=`.
+async fn mcp_handler(
+    State(st): State<Arc<AppState>>,
+    query: Query<StationQuery>,
+    headers: HeaderMap,
+    payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    let caller = query
+        .station
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    handle_mcp_request(st, headers, payload, caller).await
+}
+
+/// Мультистанционный endpoint `POST /mcp/{station}`: `station` - алиас из
+/// `station_hw_urls`. Непустой путь-параметр приоритетнее `?station=`.
+async fn mcp_station_handler(
+    State(st): State<Arc<AppState>>,
+    Path(station): Path<String>,
+    query: Query<StationQuery>,
+    headers: HeaderMap,
+    payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    let caller: Option<&str> = if !station.trim().is_empty() {
+        Some(station.as_str())
+    } else {
+        query
+            .station
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    handle_mcp_request(st, headers, payload, caller).await
+}
+
 // ---------------------------------------------------------------------------
 // Reminder scheduler
 // ---------------------------------------------------------------------------
 
 async fn notify_station_hw(st: &Arc<AppState>, _title: &str) -> Result<(), String> {
-    let Some(base) = st.cfg.station_hw_url.as_deref() else {
-        tracing::debug!("station_hw_url not set; reminder ring skipped");
+    let targets = st.cfg.broadcast_station_hw_targets();
+    if targets.is_empty() {
+        tracing::debug!("station-hw targets not configured; reminder ring skipped");
         return Ok(());
-    };
-    let cmds = vec![DeviceCommand::Led(LedRequest {
+    }
+    let cmd = DeviceCommand::Led(LedRequest {
         target: LedTarget::Ring,
         color: Rgb::new(255, 170, 0),
         priority: Priority::Reminder,
         ttl_secs: 120,
         pulse: true,
-    })];
-    for cmd in cmds {
-        let mut req = st
-            .client
-            .post(format!("{base}/v1/command"))
-            .timeout(TICK)
-            .json(&cmd);
-        if let Some(tok) = st.cfg.station_hw_token() {
-            req = req.bearer_auth(tok);
+    });
+    let tok = st.cfg.station_hw_token();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, base) in targets.into_iter().enumerate() {
+        let client = st.client.clone();
+        let tok = tok.clone();
+        let cmd = cmd.clone();
+        set.spawn(async move {
+            let mut req = client
+                .post(format!("{base}/v1/command"))
+                .timeout(HW_FANOUT_TIMEOUT)
+                .json(&cmd);
+            if let Some(t) = tok.as_deref() {
+                req = req.bearer_auth(t);
+            }
+            // Fix #2: without_url() - токен station-hw не течет в ошибки.
+            let result = match req.send().await {
+                Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                    Ok(body) => {
+                        if body.get("ok") == Some(&json!(true)) {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "station-hw rejected: {}",
+                                body.get("error").unwrap_or(&Value::Null)
+                            ))
+                        }
+                    }
+                    Err(e) => Err(format!("station-hw body: {}", e.without_url())),
+                },
+                Ok(resp) => Err(format!("station-hw status {}", resp.status())),
+                Err(e) => Err(e.without_url().to_string()),
+            };
+            (idx, result)
+        });
+    }
+    let mut failures: Vec<String> = Vec::new();
+    let mut ok_count = 0usize;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((_, Ok(()))) => ok_count += 1,
+            Ok((idx, Err(msg))) => {
+                tracing::warn!(station_idx = idx, error = %msg, "reminder ring target failed");
+                failures.push(msg);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                tracing::warn!(error = %msg, "reminder ring task failed");
+                failures.push(msg);
+            }
         }
-        // Fix #2: without_url() — токен station-hw не течёт в ошибки.
-        let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("station-hw status {}", resp.status()));
-        }
-        let body: Value = resp.json().await.map_err(|e| e.without_url().to_string())?;
-        if body.get("ok") != Some(&json!(true)) {
-            return Err(format!(
-                "station-hw rejected: {}",
-                body.get("error").unwrap_or(&Value::Null)
-            ));
-        }
+    }
+    if ok_count == 0 {
+        return Err(failures.join("; "));
     }
     Ok(())
 }
@@ -707,6 +902,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/mcp",
             post(mcp_handler).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
+        .route(
+            "/mcp/{station}",
+            post(mcp_station_handler).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .with_state(Arc::clone(&state));
 
     let listen = state.cfg.listen.clone();
@@ -753,6 +952,7 @@ mod tests {
         let (status, body) = jsonrpc_response(
             &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
             &test_state(),
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -768,6 +968,7 @@ mod tests {
         let (status, body) = jsonrpc_response(
             &json!({"jsonrpc": "2.0", "id": 2, "method": "initialize"}),
             &test_state(),
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -781,12 +982,12 @@ mod tests {
     #[tokio::test]
     async fn invalid_requests_return_invalid_request() {
         let arr = json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]);
-        let (status, body) = jsonrpc_response(&arr, &test_state()).await;
+        let (status, body) = jsonrpc_response(&arr, &test_state(), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.unwrap()["error"]["code"], json!(-32600));
 
         let no_version = json!({"id": 1, "method": "ping"});
-        let (_, body) = jsonrpc_response(&no_version, &test_state()).await;
+        let (_, body) = jsonrpc_response(&no_version, &test_state(), None).await;
         assert_eq!(body.unwrap()["error"]["code"], json!(-32600));
     }
 
@@ -796,12 +997,13 @@ mod tests {
     async fn notification_gets_202_no_body() {
         let st = test_state();
         let req = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        let (status, body) = jsonrpc_response(&req, &st).await;
+        let (status, body) = jsonrpc_response(&req, &st, None).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert!(body.is_none());
 
         let resp = mcp_handler(
             State(Arc::clone(&st)),
+            Query(StationQuery { station: None }),
             auth_headers("Bearer test-token"),
             Ok(Json(
                 json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -818,6 +1020,7 @@ mod tests {
         let (status, body) = jsonrpc_response(
             &json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
             &test_state(),
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -826,6 +1029,7 @@ mod tests {
         let (status, body) = jsonrpc_response(
             &json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {}}),
             &test_state(),
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -841,6 +1045,7 @@ mod tests {
         // Нет заголовка -> 401.
         let resp = mcp_handler(
             State(Arc::clone(&st)),
+            Query(StationQuery { station: None }),
             HeaderMap::new(),
             Ok(Json(body.clone())),
         )
@@ -851,6 +1056,7 @@ mod tests {
         // Неверный токен -> 401.
         let resp = mcp_handler(
             State(Arc::clone(&st)),
+            Query(StationQuery { station: None }),
             auth_headers("Bearer wrong"),
             Ok(Json(body.clone())),
         )
@@ -861,6 +1067,7 @@ mod tests {
         // Схема 'bearer ' в любом регистре -> 200.
         let resp = mcp_handler(
             State(Arc::clone(&st)),
+            Query(StationQuery { station: None }),
             auth_headers("bearer test-token"),
             Ok(Json(body.clone())),
         )
@@ -870,6 +1077,7 @@ mod tests {
 
         let resp = mcp_handler(
             State(Arc::clone(&st)),
+            Query(StationQuery { station: None }),
             auth_headers("Bearer test-token"),
             Ok(Json(body)),
         )
@@ -967,6 +1175,205 @@ mod tests {
         let upcoming = st.store.list_upcoming_reminders(10).unwrap();
         assert_eq!(upcoming.len(), 1);
         assert_eq!(upcoming[0].status, "scheduled");
+    }
+
+    /// Мок station-hw: считает команды, полученные на /v1/command, и отвечает
+    /// {"ok": true}. Используется в тестах мультистанционной маршрутизации.
+    async fn spawn_mock_station() -> (
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v1/command",
+            post(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    (StatusCode::OK, Json(json!({"ok": true})))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock station");
+        let addr = listener.local_addr().expect("mock station addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, hits, handle)
+    }
+
+    /// Тестовый DeviceCommand в wire-форме (round-trip через serde), чтобы
+    /// тесты не зависели от точной serde-формы энума.
+    fn test_command_json() -> Value {
+        serde_json::to_value(DeviceCommand::Led(LedRequest {
+            target: LedTarget::Ring,
+            color: Rgb::new(0, 180, 255),
+            priority: Priority::Pager,
+            ttl_secs: 60,
+            pulse: true,
+        }))
+        .expect("DeviceCommand serializes")
+    }
+
+    /// AppState с заданными алиасами станций в station_hw_urls.
+    fn state_with_stations(stations: &[(&str, String)]) -> Arc<AppState> {
+        let mut s = test_state().clone_app_state_for_test();
+        for (alias, url) in stations {
+            s.cfg
+                .station_hw_urls
+                .insert((*alias).to_string(), url.clone());
+        }
+        Arc::new(s)
+    }
+
+    /// `POST /mcp/{station}` маршрутизирует station_control на ту станцию,
+    /// чей алиас совпал, а не на другую.
+    #[tokio::test]
+    async fn mcp_station_path_routes_to_matching_station() {
+        let (kitchen_addr, kitchen_hits, kitchen_srv) = spawn_mock_station().await;
+        let (living_addr, living_hits, living_srv) = spawn_mock_station().await;
+        let st = state_with_stations(&[
+            ("kitchen", format!("http://{kitchen_addr}")),
+            ("living", format!("http://{living_addr}")),
+        ]);
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "station_control",
+                "arguments": {"command": test_command_json()},
+            },
+        });
+        let resp = mcp_station_handler(
+            State(Arc::clone(&st)),
+            Path("kitchen".to_string()),
+            Query(StationQuery { station: None }),
+            auth_headers("Bearer test-token"),
+            Ok(Json(req)),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(kitchen_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(living_hits.load(Ordering::Relaxed), 0);
+        kitchen_srv.abort();
+        living_srv.abort();
+    }
+
+    /// `?station=` на /mcp - fallback: маршрутизирует так же, как путь-параметр.
+    #[tokio::test]
+    async fn mcp_query_station_fallback() {
+        let (a1, hits1, srv1) = spawn_mock_station().await;
+        let (a2, hits2, srv2) = spawn_mock_station().await;
+        let st = state_with_stations(&[
+            ("kitchen", format!("http://{a1}")),
+            ("living", format!("http://{a2}")),
+        ]);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "station_control",
+                "arguments": {"command": test_command_json()},
+            },
+        });
+        let resp = mcp_handler(
+            State(Arc::clone(&st)),
+            Query(StationQuery {
+                station: Some("living".into()),
+            }),
+            auth_headers("Bearer test-token"),
+            Ok(Json(req)),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hits1.load(Ordering::Relaxed), 0);
+        assert_eq!(hits2.load(Ordering::Relaxed), 1);
+        srv1.abort();
+        srv2.abort();
+    }
+
+    /// Явный "station": "all" в аргументах перекрывает вызывающий алиас и
+    /// рассылает команду на все станции.
+    #[tokio::test]
+    async fn station_control_all_fans_out_to_every_station() {
+        let (a1, hits1, srv1) = spawn_mock_station().await;
+        let (a2, hits2, srv2) = spawn_mock_station().await;
+        let st = state_with_stations(&[
+            ("kitchen", format!("http://{a1}")),
+            ("living", format!("http://{a2}")),
+        ]);
+        let args = json!({"command": test_command_json(), "station": "all"});
+        let res = call_tool(
+            &st,
+            &json!({"name": "station_control", "arguments": args}),
+            Some("kitchen"),
+        )
+        .await;
+        assert_eq!(res["isError"], json!(false));
+        assert_eq!(hits1.load(Ordering::Relaxed), 1);
+        assert_eq!(hits2.load(Ordering::Relaxed), 1);
+        srv1.abort();
+        srv2.abort();
+    }
+
+    /// Неизвестный алиас "station" возвращает isError=true и не трогает станции.
+    #[tokio::test]
+    async fn station_control_unknown_alias_returns_is_error() {
+        let (a1, hits1, srv1) = spawn_mock_station().await;
+        let st = state_with_stations(&[("kitchen", format!("http://{a1}"))]);
+        let args = json!({"command": test_command_json(), "station": "bedroom"});
+        let res = call_tool(
+            &st,
+            &json!({"name": "station_control", "arguments": args}),
+            Some("kitchen"),
+        )
+        .await;
+        assert_eq!(res["isError"], json!(true));
+        let text = res["content"][0]["text"].as_str().expect("error text");
+        assert!(text.contains("unknown station alias"));
+        assert_eq!(hits1.load(Ordering::Relaxed), 0);
+        srv1.abort();
+    }
+
+    /// Одна станция онлайн ({"ok": true}), одна оффлайн (127.0.0.1:1):
+    /// напоминание помечается fired, fire_due_reminders возвращает Ok.
+    #[tokio::test]
+    async fn fire_due_reminders_fires_when_one_station_ok() {
+        let (ok_addr, ok_hits, ok_srv) = spawn_mock_station().await;
+        let mut s = test_state().clone_app_state_for_test();
+        s.cfg
+            .station_hw_urls
+            .insert("kitchen".into(), format!("http://{ok_addr}"));
+        s.cfg
+            .station_hw_urls
+            .insert("living".into(), "http://127.0.0.1:1".to_string());
+        let st = Arc::new(s);
+
+        st.store
+            .add_reminder_stages(
+                "Проверка",
+                &jiff::Timestamp::now()
+                    .strftime("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string(),
+                &[0],
+            )
+            .unwrap();
+
+        fire_due_reminders(&st).await.unwrap();
+        ok_srv.abort();
+
+        assert_eq!(ok_hits.load(Ordering::Relaxed), 1);
+        let upcoming = st.store.list_upcoming_reminders(10).unwrap();
+        assert!(upcoming.is_empty());
     }
 }
 

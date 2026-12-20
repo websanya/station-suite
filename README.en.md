@@ -25,7 +25,7 @@ The companion server exposes 10 MCP tools:
 - `reminder_create`, `reminder_list`, and `reminder_ack` store multi-stage reminders in SQLite (for example, the evening before and one hour ahead).
 - `radio_search` queries Radio Browser for stream URLs.
 - `weather_details` and `morning_briefing` pull temperature, wind, pressure in mmHg, 12-hour precipitation probability, and European AQI from Open-Meteo.
-- `station_control` forwards hardware commands to `station-hw`.
+- `station_control` forwards hardware commands to `station-hw` (for multi-speaker setups define `[station_hw_urls]`, point each speaker at `/mcp/<alias>`, and optionally pass `station` or `"all"`; reminder and pager LED pulses broadcast best-effort to every configured speaker).
 - `pager_inbox` and `pager_send` provide an optional two-way Telegram pager behind a strict `chat_id` allowlist and a dedicated SOCKS5 proxy. It sits behind the default `telegram` Cargo feature and only polls when `TELEGRAM_BOT_TOKEN` is set.
 
 ## Scope and tradeoffs
