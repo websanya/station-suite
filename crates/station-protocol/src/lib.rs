@@ -279,6 +279,12 @@ pub struct DeviceProfile {
     pub light_sensor_name: Option<String>,
     #[serde(default)]
     pub proximity_diff_path: Option<String>,
+    /// Calibrated "hand near" diff value (overrides the built-in 900).
+    #[serde(default)]
+    pub proximity_near_threshold: Option<i32>,
+    /// Calibrated "hand far" diff value (overrides the built-in 700).
+    #[serde(default)]
+    pub proximity_far_threshold: Option<i32>,
     #[serde(default)]
     pub thermal_zone: Option<String>,
     #[serde(default)]
@@ -527,5 +533,66 @@ has_pd = false
         assert!(!p.capabilities.has_proximity);
         assert!(!p.capabilities.has_pd);
         assert_eq!(p.led_sysfs_name(LedTarget::Logo, 0), None);
+    }
+
+    #[test]
+    fn profile_toml_proximity_thresholds() {
+        let omitted = r#"
+model = "cucumber"
+ring_leds = 24
+logo_leds = 6
+ring_fb = "/dev/fb0"
+logo_fb = "/dev/fb1"
+ring_led_prefix = "cucumber:white:ring-"
+logo_led_prefix = "cucumber:white:logo-"
+clock_led_prefix = "cucumber:white:clock-"
+light_sensor_name = "ltr308als01"
+proximity_diff_path = "/sys/bus/i2c/devices/1-0012/diff"
+thermal_zone = "/sys/class/thermal/thermal_zone0/temp"
+pd_supply_path = "/sys/class/power_supply/ya_pd"
+
+[capabilities]
+has_proximity = false
+has_ring_fb = true
+has_logo_fb = true
+has_clock = true
+has_bt_source = true
+has_pd = true
+"#;
+        let p = DeviceProfile::from_toml(omitted).unwrap();
+        assert_eq!(p.proximity_near_threshold, None);
+        assert_eq!(p.proximity_far_threshold, None);
+
+        let configured = r#"
+model = "cucumber"
+ring_leds = 24
+logo_leds = 6
+ring_fb = "/dev/fb0"
+logo_fb = "/dev/fb1"
+ring_led_prefix = "cucumber:white:ring-"
+logo_led_prefix = "cucumber:white:logo-"
+clock_led_prefix = "cucumber:white:clock-"
+light_sensor_name = "ltr308als01"
+proximity_diff_path = "/sys/bus/i2c/devices/1-0012/diff"
+proximity_near_threshold = 18000
+proximity_far_threshold = 10000
+thermal_zone = "/sys/class/thermal/thermal_zone0/temp"
+pd_supply_path = "/sys/class/power_supply/ya_pd"
+bt_headphones_mac = "AA:BB:CC:DD:EE:FF"
+
+[capabilities]
+has_proximity = true
+has_ring_fb = true
+has_logo_fb = true
+has_clock = true
+has_bt_source = true
+has_pd = true
+"#;
+        let p = DeviceProfile::from_toml(configured).unwrap();
+        assert_eq!(p.proximity_near_threshold, Some(18000));
+        assert_eq!(p.proximity_far_threshold, Some(10000));
+        let written = toml::to_string(&p).unwrap();
+        let reparsed = DeviceProfile::from_toml(&written).unwrap();
+        assert_eq!(reparsed, p);
     }
 }

@@ -4,8 +4,9 @@
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
 
-Instead, report vulnerabilities privately via GitHub Security Advisories
-(`Security -> Advisories -> Report a vulnerability`) or by emailing the
+Instead, report vulnerabilities privately via the GitHub Security Advisory
+form at <https://github.com/websanya/station-suite/security/advisories/new>
+(`Security -> Advisories -> Report a vulnerability`), or by emailing the
 maintainer directly.
 
 Include:

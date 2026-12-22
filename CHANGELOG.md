@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.1] - 2026-12-22
+
+### Added
+- Optional `proximity_near_threshold` and `proximity_far_threshold` fields on `DeviceProfile` in `station-protocol`, so per-model TOML profiles can override the built-in AW96105 hysteresis bounds (defaults stay 900 near / 700 far).
+- `station-hw` now honors profile thresholds via `ProximityDetector::with_thresholds`, falling back to the built-in bounds with a `tracing::warn!` when a profile supplies an invalid pair (`near <= 0` or `far >= near`).
+- Low-cardinality Prometheus metrics in `station-hw` `/metrics`: gauges for active ring and clock priority, audio playback, ambient lux, and proximity diff, plus counters for dispatched commands, metric scrapes, proximity acks, and nightlight auto-triggers.
+- CLI version flag (`-V` / `--version`) on both `station-hw` and `station-companion-mcp`.
+- Direct GitHub Security Advisory reporting URL in `SECURITY.md`.
+
+### Changed
+- `profiles/cucumber.toml` ships `has_proximity = false` by default. On Station Midi the `aw96105` node at `/sys/bus/i2c/devices/1-0012/diff` exposes top-glass capacitive touch pads whose idle delta jitter (-600 to +2400) crosses the generic 900/700 proximity threshold and false-triggers nightlight and gesture acks. The profile documents calibrated `proximity_near_threshold = 18000` and `proximity_far_threshold = 10000` examples for users who tune touch-wake.
+
+### Fixed
+- `station-hw` ticker now publishes hardware gauge samples once per tick and refreshes active ring/clock priority and audio gauges on every `/metrics` scrape, so dashboards never show stale state after an effect expires.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

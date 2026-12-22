@@ -96,10 +96,38 @@ struct ProximityDetector {
 }
 
 impl ProximityDetector {
+    #[cfg(test)]
     fn new() -> Self {
         Self {
             near_at: NEAR_THRESHOLD,
             far_at: FAR_THRESHOLD,
+            near: false,
+        }
+    }
+
+    /// Build a detector with profile-supplied thresholds.
+    ///
+    /// `None` falls back to the built-in defaults; an invalid pair
+    /// (`near_at <= 0` or `far_at >= near_at`) also falls back to the
+    /// defaults with a warning.
+    fn with_thresholds(near_at: Option<i32>, far_at: Option<i32>) -> Self {
+        let near_at = near_at.unwrap_or(NEAR_THRESHOLD);
+        let far_at = far_at.unwrap_or(FAR_THRESHOLD);
+        if near_at <= 0 || far_at >= near_at {
+            tracing::warn!(
+                near_at,
+                far_at,
+                "invalid proximity thresholds; falling back to defaults"
+            );
+            return Self {
+                near_at: NEAR_THRESHOLD,
+                far_at: FAR_THRESHOLD,
+                near: false,
+            };
+        }
+        Self {
+            near_at,
+            far_at,
             near: false,
         }
     }
@@ -352,11 +380,47 @@ fn ack_alerts(state: &Arc<AppState>) {
     }
 }
 
+/// Publish the current low-cardinality Prometheus gauges.
+///
+/// Single-instance daemon: no labels, scalar gauges and counters only.
+fn refresh_gauges(state: &Arc<AppState>, lux: Option<u32>, prox_diff: Option<i32>) {
+    let (rp, cp) = {
+        let a = lk(&state.arbiter);
+        (
+            a.active_ring().map(|r| r.priority.as_u16()).unwrap_or(0),
+            a.active_clock().map(|c| c.priority.as_u16()).unwrap_or(0),
+        )
+    };
+    state
+        .metrics
+        .set_gauge("station_hw_active_ring_priority", f64::from(rp));
+    state
+        .metrics
+        .set_gauge("station_hw_active_clock_priority", f64::from(cp));
+    state.metrics.set_gauge(
+        "station_hw_audio_playing",
+        if hw::is_audio_playing() { 1.0 } else { 0.0 },
+    );
+    if let Some(l) = lux {
+        state
+            .metrics
+            .set_gauge("station_hw_light_lux", f64::from(l));
+    }
+    if let Some(d) = prox_diff {
+        state
+            .metrics
+            .set_gauge("station_hw_proximity_diff", f64::from(d));
+    }
+}
+
 fn dispatch_command(state: &Arc<AppState>, body: &[u8]) -> String {
     let cmd: DeviceCommand = match serde_json::from_slice(body) {
         Ok(c) => c,
         Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
     };
+    state
+        .metrics
+        .increment_counter("station_hw_commands_total", 1);
     let now = Instant::now();
     let v = match cmd {
         DeviceCommand::Led(req) => {
@@ -540,11 +604,17 @@ fn route(state: &Arc<AppState>, req: &ParsedRequest) -> (&'static str, &'static 
             "application/json",
             snapshot(state, true).into_bytes(),
         ),
-        ("GET", "/metrics") => (
-            "200 OK",
-            "text/plain; version=0.0.4",
-            state.metrics.render_prometheus().into_bytes(),
-        ),
+        ("GET", "/metrics") => {
+            state
+                .metrics
+                .increment_counter("station_hw_metrics_scrapes_total", 1);
+            refresh_gauges(state, None, None);
+            (
+                "200 OK",
+                "text/plain; version=0.0.4",
+                state.metrics.render_prometheus().into_bytes(),
+            )
+        }
         ("POST", "/v1/command") => {
             if let Some(tok) = &state.token {
                 if !bearer_ok(&req.headers, tok) {
@@ -748,14 +818,21 @@ fn tick_once(state: &Arc<AppState>) {
     }
     tick_ambient_weather(state);
     if !state.profile.capabilities.has_proximity {
+        refresh_gauges(
+            state,
+            hw::read_light_lux(&state.profile),
+            hw::read_proximity_max(&state.profile),
+        );
         return;
     }
     // LTR-308 self-glare guard: only refresh the ambient baseline while
     // the ring is dark, so ring glow never counts as room light.
     let ring_idle = lk(&state.arbiter).active_ring().is_none();
+    let mut lux_sample: Option<u32> = None;
     if ring_idle {
-        if let Some(lux) = hw::read_light_lux(&state.profile) {
-            *lk(&state.ring_dark_baseline) = Some(lux);
+        lux_sample = hw::read_light_lux(&state.profile);
+        if let Some(l) = lux_sample {
+            *lk(&state.ring_dark_baseline) = Some(l);
         }
     }
     let dark = lk(&state.ring_dark_baseline).is_none_or(|l| l < DARK_LUX);
@@ -768,17 +845,24 @@ fn tick_once(state: &Arc<AppState>) {
         matches!(p, Some(Priority::Reminder) | Some(Priority::Alarm))
     };
     let Some(diff) = hw::read_proximity_max(&state.profile) else {
+        refresh_gauges(state, lux_sample, None);
         return;
     };
-    if !lk(&state.proximity).observe(diff) {
-        return; // only act on the rising edge
+    if lk(&state.proximity).observe(diff) {
+        if alert {
+            // gesture toward the station: ack the pending Reminder/Alarm.
+            state
+                .metrics
+                .increment_counter("station_hw_proximity_acks_total", 1);
+            ack_alerts(state);
+        } else if dark && ring_idle {
+            state
+                .metrics
+                .increment_counter("station_hw_nightlight_auto_triggers_total", 1);
+            trigger_nightlight(state, NIGHTLIGHT_SECS);
+        }
     }
-    if alert {
-        // gesture toward the station: ack the pending Reminder/Alarm.
-        ack_alerts(state);
-    } else if dark && ring_idle {
-        trigger_nightlight(state, NIGHTLIGHT_SECS);
-    }
+    refresh_gauges(state, lux_sample, Some(diff));
 }
 
 fn tick_ambient_weather(state: &Arc<AppState>) {
@@ -932,6 +1016,10 @@ fn main() {
                     .unwrap_or_else(|| DEFAULT_LISTEN.into());
             }
             "--dry-run" => dry_run = true,
+            "--version" | "-V" => {
+                println!("station-hw {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             other => {
                 eprintln!("unknown arg: {other}");
                 std::process::exit(2);
@@ -994,10 +1082,14 @@ fn main() {
         std::process::exit(2);
     }
 
+    let (prox_near, prox_far) = (
+        profile.proximity_near_threshold,
+        profile.proximity_far_threshold,
+    );
     let state = Arc::new(AppState {
         profile: Arc::new(profile),
         arbiter: Mutex::new(ResourceArbiter::new()),
-        proximity: Mutex::new(ProximityDetector::new()),
+        proximity: Mutex::new(ProximityDetector::with_thresholds(prox_near, prox_far)),
         metrics: MetricsRegistry::new(
             "station-hw",
             env!("CARGO_PKG_VERSION"),
@@ -1086,6 +1178,40 @@ mod tests {
         assert!(!d.observe(750));
         assert!(!d.observe(650)); // <= 700: drops back to far
         assert!(d.observe(950)); // rising edge possible again
+    }
+
+    #[test]
+    fn proximity_custom_thresholds() {
+        let d = ProximityDetector::with_thresholds(Some(18_000), Some(10_000));
+        assert_eq!(d.near_at, 18_000);
+        assert_eq!(d.far_at, 10_000);
+        assert!(!d.near);
+        let mut d = ProximityDetector::with_thresholds(Some(18_000), Some(10_000));
+        assert!(!d.observe(12_000));
+        assert!(d.observe(18_000));
+        assert!(!d.observe(14_000));
+
+        let d = ProximityDetector::with_thresholds(None, None);
+        assert_eq!(d.near_at, NEAR_THRESHOLD);
+        assert_eq!(d.far_at, FAR_THRESHOLD);
+    }
+
+    #[test]
+    fn proximity_invalid_thresholds_fall_back() {
+        let d = ProximityDetector::with_thresholds(Some(500), Some(900));
+        assert_eq!(d.near_at, NEAR_THRESHOLD);
+        assert_eq!(d.far_at, FAR_THRESHOLD);
+        let d = ProximityDetector::with_thresholds(Some(900), Some(900));
+        assert_eq!(d.near_at, NEAR_THRESHOLD);
+
+        let d = ProximityDetector::with_thresholds(Some(0), Some(0));
+        assert_eq!(d.near_at, NEAR_THRESHOLD);
+        let d = ProximityDetector::with_thresholds(Some(-5), Some(-10));
+        assert_eq!(d.near_at, NEAR_THRESHOLD);
+
+        let d = ProximityDetector::with_thresholds(Some(18_000), None);
+        assert_eq!(d.near_at, 18_000);
+        assert_eq!(d.far_at, FAR_THRESHOLD);
     }
 
     #[test]

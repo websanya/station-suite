@@ -21,6 +21,13 @@ clock_led_prefix = "cucumber:white:clock-"
 # --- Sensors / sysfs ---
 light_sensor_name = "ltr308als01"
 proximity_diff_path = "/sys/bus/i2c/devices/1-0012/diff"
+# On Station Midi (cucumber) the aw96105 diff node also exposes the
+# top-glass capacitive touch pads: their idle delta jitter (-600..+2400)
+# exceeds the generic 900/700 proximity threshold and would false-trigger
+# the nightlight and gesture-ack paths. After calibrating touch-wake, set
+# thresholds above the noise floor, then enable has_proximity = true:
+# proximity_near_threshold = 18000
+# proximity_far_threshold = 10000
 thermal_zone = "/sys/class/thermal/thermal_zone0/temp"
 pd_supply_path = "/sys/class/power_supply/ya_pd"
 
@@ -29,7 +36,9 @@ pd_supply_path = "/sys/class/power_supply/ya_pd"
 # bt_headphones_mac = "AA:BB:CC:DD:EE:FF"
 
 [capabilities]
-has_proximity = true
+# has_proximity = false by default: see the touch-pad jitter note in the
+# sensors section above before flipping this to true.
+has_proximity = false
 has_ring_fb = true
 has_logo_fb = true
 has_clock = true

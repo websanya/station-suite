@@ -791,6 +791,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 config_path = args.get(i).cloned();
             }
             "--dry-run" => dry_run = true,
+            "--version" | "-V" => {
+                println!("{SERVICE} {VERSION}");
+                return Ok(());
+            }
             other => {
                 eprintln!("unknown argument: {other}");
                 std::process::exit(2);

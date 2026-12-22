@@ -604,6 +604,8 @@ mod tests {
             clock_led_prefix: "testbox:white:clock-".into(),
             light_sensor_name: Some("ltr308als01".into()),
             proximity_diff_path: Some("/sys/bus/i2c/devices/1-0012/diff".into()),
+            proximity_near_threshold: None,
+            proximity_far_threshold: None,
             thermal_zone: None,
             pd_supply_path: None,
             bt_headphones_mac: Some("AA:BB:CC:DD:EE:FF".into()),
