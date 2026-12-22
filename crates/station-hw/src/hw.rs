@@ -202,13 +202,82 @@ pub fn clock_led_names(profile: &DeviceProfile) -> ClockLedNames {
     }
 }
 
-fn pulse_sync_latch(profile: &DeviceProfile) {
-    let s0 = format!("{}:sync:clock-0", profile.model);
-    let s1 = format!("{}:sync:clock-1", profile.model);
-    for val in ["0", "1", "0"] {
-        write_sysfs_led(&s0, val);
-        write_sysfs_led(&s1, val);
+/// Serializes every clock sync-latch / bulk-flush sysfs transaction so the
+/// 1 Hz heal tick and a weather redraw can never interleave `"1"`/`"0"`
+/// writes on the shared `<model>:sync:clock-0/1` latch nodes.
+static CLOCK_SYNC_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Lock [`CLOCK_SYNC_IO_LOCK`], recovering the mutex when a previous holder
+/// panicked mid-transaction (a stray `"1"` is self-healing: the next latch
+/// reset clears it).
+fn lock_clock_io() -> std::sync::MutexGuard<'static, ()> {
+    CLOCK_SYNC_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn sync_led_paths(profile: &DeviceProfile) -> (String, String) {
+    (
+        format!("{}:sync:clock-0", profile.model),
+        format!("{}:sync:clock-1", profile.model),
+    )
+}
+
+/// True when one `<model>:sync:clock-N` node currently reads `"1"`.
+fn sync_node_latched(name: &str) -> bool {
+    let path = format!("/sys/class/leds/{name}/brightness");
+    fs::read_to_string(path)
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+}
+
+/// Run `f` inside a kernel sync transaction when the model exposes the
+/// `<model>:sync:clock-0/1` latch.
+///
+/// Verified against `leds-yandex-aw21036.ko` (`aw21036_brightness_set`,
+/// `aw21036_work`) and `leds-aw2101x.ko`: writing `"1"` sets
+/// `chip->sync_enabled`, so every segment write inside `f` only updates
+/// `chip->br_buf` in kernel RAM (no per-LED `system_wq` kworker), and the
+/// `1 -> 0` edge afterwards commits the whole buffer in ONE atomic
+/// `regmap_bulk_write`. Without a latch, `f` runs directly.
+fn with_clock_sync(profile: &DeviceProfile, has_sync_latch: bool, f: impl FnOnce()) {
+    if !has_sync_latch {
+        f();
+        return;
     }
+    let _guard = lock_clock_io();
+    let (s0, s1) = sync_led_paths(profile);
+    write_sysfs_led(&s0, "1");
+    write_sysfs_led(&s1, "1");
+    f();
+    write_sysfs_led(&s0, "0");
+    write_sysfs_led(&s1, "0");
+}
+
+/// Flush the kernel `chip->br_buf` clock buffer to the AW21036/AW21012 in
+/// one atomic bulk I2C write (`"1"` then `"0"` on both sync nodes) WITHOUT
+/// touching any segment brightness. No-op without a clock or latch.
+pub fn flush_clock_sync_buffer(profile: &DeviceProfile) {
+    if !profile.capabilities.has_clock {
+        return;
+    }
+    if !clock_led_names(profile).has_sync_latch {
+        return;
+    }
+    let _guard = lock_clock_io();
+    let (s0, s1) = sync_led_paths(profile);
+    write_sysfs_led(&s0, "1");
+    write_sysfs_led(&s1, "1");
+    write_sysfs_led(&s0, "0");
+    write_sysfs_led(&s1, "0");
+}
+
+/// True while either `<model>:sync:clock-0/1` node reads `"1"` (a stuck
+/// latch left by stock `maind` minute ticks).
+pub fn is_clock_sync_latched(profile: &DeviceProfile) -> bool {
+    if !profile.capabilities.has_clock || !clock_led_names(profile).has_sync_latch {
+        return false;
+    }
+    let (s0, s1) = sync_led_paths(profile);
+    sync_node_latched(&s0) || sync_node_latched(&s1)
 }
 
 pub fn clock_display_enabled() -> bool {
@@ -262,20 +331,79 @@ pub fn snapshot_clock(profile: &DeviceProfile) -> Option<ClockSnapshot> {
     })
 }
 
-/// Restore a previously captured clock snapshot.
+/// Balance the colon dots of a clock snapshot (pure, unit-testable).
+///
+/// On stock time displays (`CucumberClockLedController` and `plum`) the
+/// `:` always lights BOTH dots (`p3`/`q3`, `DH`/`DL`) to identical
+/// brightness (or both `0` when blank/temp), so a torn mid-frame read like
+/// `p3=255, q3=0` can only be a glitch: when the max parsed colon
+/// brightness is `> 0`, every colon entry is healed to that value and
+/// `max_brightness` is raised to at least it.
+pub fn normalize_clock_snapshot_colons(
+    names: &ClockLedNames,
+    snap: &ClockSnapshot,
+) -> ClockSnapshot {
+    let max_colon = snap
+        .leds
+        .iter()
+        .filter(|(name, _)| names.colons.contains(name))
+        .filter_map(|(_, v)| v.trim().parse::<u8>().ok())
+        .max()
+        .unwrap_or(0);
+    let mut out = snap.clone();
+    if max_colon == 0 {
+        return out;
+    }
+    let healed = max_colon.to_string();
+    for entry in out.leds.iter_mut() {
+        if names.colons.contains(&entry.0) {
+            entry.1 = healed.clone();
+        }
+    }
+    out.max_brightness = out.max_brightness.max(max_colon);
+    out
+}
+
+/// True when every colon entry present in `snap.leds` carries the same
+/// `u8` brightness (an unparseable colon value counts as unbalanced; no
+/// colon entries at all is vacuously balanced). Used to skip torn
+/// mid-transition frames.
+pub fn clock_colons_balanced(names: &ClockLedNames, snap: &ClockSnapshot) -> bool {
+    let mut first: Option<u8> = None;
+    for (name, val) in &snap.leds {
+        if !names.colons.contains(name) {
+            continue;
+        }
+        let Ok(v) = val.trim().parse::<u8>() else {
+            return false;
+        };
+        if first.is_some_and(|prev| prev != v) {
+            return false;
+        }
+        first = Some(v);
+    }
+    true
+}
+
+/// Restore a previously captured clock snapshot: torn colon reads are
+/// healed first, then all LEDs are written inside ONE sync transaction so
+/// the kernel commits `chip->br_buf` atomically instead of spawning 31
+/// racing kworkers across the SMP cores.
 pub fn restore_clock_snapshot(profile: &DeviceProfile, snap: &ClockSnapshot) {
     if !profile.capabilities.has_clock {
         return;
     }
-    for (name, val) in &snap.leds {
-        write_sysfs_led(name, val);
-    }
-    if clock_led_names(profile).has_sync_latch {
-        pulse_sync_latch(profile);
-    }
+    let names = clock_led_names(profile);
+    let snap = normalize_clock_snapshot_colons(&names, snap);
+    with_clock_sync(profile, names.has_sync_latch, || {
+        for (name, val) in &snap.leds {
+            write_sysfs_led(name, val);
+        }
+    });
 }
 
-/// Render `text` on the 4-digit seven-segment clock at a specific brightness.
+/// Render `text` on the 4-digit seven-segment clock at a specific
+/// brightness, inside ONE sync transaction (see [`with_clock_sync`]).
 pub fn render_clock_temp_at_brightness(
     profile: &DeviceProfile,
     text: &str,
@@ -286,35 +414,34 @@ pub fn render_clock_temp_at_brightness(
         return;
     }
     let names = clock_led_names(profile);
-    let segs = encode_4digit_temp(text);
-    let on_val = brightness.to_string();
-    for (pos, seg_set) in segs.iter().enumerate() {
-        for (seg_idx, &on) in seg_set.iter().enumerate() {
-            let digit = names.digits[pos][seg_idx].as_str();
-            write_sysfs_led(digit, if on { &on_val } else { "0" });
+    with_clock_sync(profile, names.has_sync_latch, || {
+        let segs = encode_4digit_temp(text);
+        let on_val = brightness.to_string();
+        for (pos, seg_set) in segs.iter().enumerate() {
+            for (seg_idx, &on) in seg_set.iter().enumerate() {
+                let digit = names.digits[pos][seg_idx].as_str();
+                write_sysfs_led(digit, if on { &on_val } else { "0" });
+            }
         }
-    }
-    for colon in &names.colons {
-        write_sysfs_led(colon, "0");
-    }
-    write_sysfs_led(&names.degree, if show_degree { &on_val } else { "0" });
-    if names.has_sync_latch {
-        pulse_sync_latch(profile);
-    }
+        for colon in &names.colons {
+            write_sysfs_led(colon, "0");
+        }
+        write_sysfs_led(&names.degree, if show_degree { &on_val } else { "0" });
+    });
 }
 
-/// Toggle only the degree symbol LED (0 = off, >0 = brightness) for blinking
-/// feels-like indication without redrawing digit segments.
+/// Toggle only the degree symbol LED (0 = off, >0 = brightness) for
+/// blinking feels-like indication without redrawing digit segments, inside
+/// ONE sync transaction (see [`with_clock_sync`]).
 pub fn set_clock_degree(profile: &DeviceProfile, brightness: u8) {
     if !profile.capabilities.has_clock {
         return;
     }
     let names = clock_led_names(profile);
-    let val = brightness.to_string();
-    write_sysfs_led(&names.degree, &val);
-    if names.has_sync_latch {
-        pulse_sync_latch(profile);
-    }
+    with_clock_sync(profile, names.has_sync_latch, || {
+        let val = brightness.to_string();
+        write_sysfs_led(&names.degree, &val);
+    });
 }
 
 /// Render `text` on the 4-digit seven-segment clock at its current brightness.
@@ -355,20 +482,22 @@ pub fn read_device_location() -> Option<(f64, f64)> {
 }
 
 /// Workaround for stock firmware that writes `1` to `<model>:sync:clock-0/1`
-/// on each minute tick without clearing it back to `0`, leaving the `aw21036`
-/// latch stuck until the next `0 -> 1` edge. Safe no-op when sysfs nodes are absent.
+/// on each minute tick without clearing it back to `0`, leaving the latch
+/// stuck. Both nodes are checked and cleared individually. Callers are
+/// expected to debounce this (only after `"1"` has been seen on 2
+/// consecutive 1 Hz ticks) so a tick never races a mid-transaction bulk
+/// commit. Safe no-op when sysfs nodes are absent.
 pub fn reset_clock_sync_if_latched(profile: &DeviceProfile) {
     if !profile.capabilities.has_clock {
         return;
     }
-    let s0 = format!("{}:sync:clock-0", profile.model);
-    let s1 = format!("{}:sync:clock-1", profile.model);
-    let p0 = format!("/sys/class/leds/{s0}/brightness");
-    if let Ok(val) = fs::read_to_string(&p0) {
-        if val.trim() == "1" {
-            write_sysfs_led(&s0, "0");
-            write_sysfs_led(&s1, "0");
-        }
+    let _guard = lock_clock_io();
+    let (s0, s1) = sync_led_paths(profile);
+    if sync_node_latched(&s0) {
+        write_sysfs_led(&s0, "0");
+    }
+    if sync_node_latched(&s1) {
+        write_sysfs_led(&s1, "0");
     }
 }
 
@@ -644,6 +773,9 @@ mod tests {
         render_clock_temp(&p, "", false); // blanking path (fix #12 consumer)
         restore_ring_default(&p);
         restore_logo_default(&p);
+        flush_clock_sync_buffer(&p);
+        reset_clock_sync_if_latched(&p);
+        assert!(!is_clock_sync_latched(&p));
 
         assert!(read_light_lux(&p).is_none());
         assert!(read_proximity_max(&p).is_none());
@@ -768,5 +900,88 @@ mod tests {
             vec!["cucumber:white:clock-p3", "cucumber:white:clock-q3"]
         );
         assert!(names.has_sync_latch);
+    }
+
+    #[test]
+    fn normalize_clock_snapshot_colons_heals_torn_pair() {
+        let p = profile();
+        let names = clock_led_names(&p);
+        let torn = ClockSnapshot {
+            leds: vec![
+                ("testbox:white:clock-p3".to_string(), "255".to_string()),
+                ("testbox:white:clock-q3".to_string(), "0".to_string()),
+                ("testbox:white:clock-a1".to_string(), "180".to_string()),
+            ],
+            max_brightness: 180,
+        };
+        let healed = normalize_clock_snapshot_colons(&names, &torn);
+        let p3 = healed
+            .leds
+            .iter()
+            .find(|(name, _)| name == "testbox:white:clock-p3")
+            .map(|(_, v)| v)
+            .unwrap();
+        let q3 = healed
+            .leds
+            .iter()
+            .find(|(name, _)| name == "testbox:white:clock-q3")
+            .map(|(_, v)| v)
+            .unwrap();
+        assert_eq!(p3, "255");
+        assert_eq!(q3, "255");
+        assert_eq!(healed.max_brightness, 255);
+    }
+
+    #[test]
+    fn normalize_clock_snapshot_colons_keeps_blank_pair() {
+        let p = profile();
+        let names = clock_led_names(&p);
+        let blank = ClockSnapshot {
+            leds: vec![
+                ("testbox:white:clock-p3".to_string(), "0".to_string()),
+                ("testbox:white:clock-q3".to_string(), "0".to_string()),
+                ("testbox:white:clock-a1".to_string(), "200".to_string()),
+            ],
+            max_brightness: 200,
+        };
+        let out = normalize_clock_snapshot_colons(&names, &blank);
+        let p3 = out
+            .leds
+            .iter()
+            .find(|(name, _)| name == "testbox:white:clock-p3")
+            .map(|(_, v)| v)
+            .unwrap();
+        let q3 = out
+            .leds
+            .iter()
+            .find(|(name, _)| name == "testbox:white:clock-q3")
+            .map(|(_, v)| v)
+            .unwrap();
+        assert_eq!(p3, "0");
+        assert_eq!(q3, "0");
+        assert_eq!(out.max_brightness, 200);
+    }
+
+    #[test]
+    fn clock_colons_balanced_rules() {
+        let p = profile();
+        let names = clock_led_names(&p);
+        let mk = |p3: &str, q3: &str| ClockSnapshot {
+            leds: vec![
+                ("testbox:white:clock-p3".to_string(), p3.to_string()),
+                ("testbox:white:clock-q3".to_string(), q3.to_string()),
+                ("testbox:white:clock-a1".to_string(), "128".to_string()),
+            ],
+            max_brightness: 128,
+        };
+        assert!(clock_colons_balanced(&names, &mk("255", "255")));
+        assert!(clock_colons_balanced(&names, &mk("0", "0")));
+        assert!(!clock_colons_balanced(&names, &mk("255", "0")));
+        assert!(!clock_colons_balanced(&names, &mk("0", "255")));
+        let no_colons = ClockSnapshot {
+            leds: vec![("testbox:white:clock-a1".to_string(), "128".to_string())],
+            max_brightness: 128,
+        };
+        assert!(clock_colons_balanced(&names, &no_colons));
     }
 }

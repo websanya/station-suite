@@ -190,6 +190,109 @@ struct AmbientWeather {
     next_show_at: Instant,
 }
 
+/// 1 Hz bookkeeping for the clock sync latch heal (see
+/// `tick_clock_sync_heal`): debounce the reset of a stuck stock-`maind`
+/// sync latch and remember enough about the idle clock to issue exactly
+/// one atomic bulk flush 1 s after any `maind` redraw leaves `p3`/`q3`
+/// torn.
+struct ClockSyncTracker {
+    /// Consecutive ticks that saw `"1"` on `<model>:sync:clock-0/1`.
+    latched_ticks: u8,
+    /// Last idle clock snapshot observed by the heal tick.
+    last_seen: Option<hw::ClockSnapshot>,
+    /// Snapshot for which an atomic bulk flush was already issued.
+    flushed_for: Option<hw::ClockSnapshot>,
+    /// Consecutive balanced ticks with an unchanged snapshot (redraw
+    /// debounce; the periodic re-flush fires at 10).
+    steady_ticks: u8,
+    /// Consecutive ticks that saw an unbalanced colon pair.
+    unbalanced_ticks: u8,
+}
+
+impl ClockSyncTracker {
+    fn new() -> Self {
+        Self {
+            latched_ticks: 0,
+            last_seen: None,
+            flushed_for: None,
+            steady_ticks: 0,
+            unbalanced_ticks: 0,
+        }
+    }
+
+    /// Pure state transition for one 1 Hz heal tick.
+    ///
+    /// Returns `(reset_latch, flush_buffer)` - side-effect flags the
+    /// caller applies after the call; the tracker itself performs no I/O.
+    fn observe(
+        &mut self,
+        idle: bool,
+        weather_showing: bool,
+        latched: bool,
+        current: Option<hw::ClockSnapshot>,
+        balanced: bool,
+    ) -> (bool, bool) {
+        if !idle {
+            self.latched_ticks = 0;
+            self.last_seen = None;
+            self.flushed_for = None;
+            self.steady_ticks = 0;
+            self.unbalanced_ticks = 0;
+            return (false, false);
+        }
+        self.latched_ticks = if latched {
+            self.latched_ticks.saturating_add(1)
+        } else {
+            0
+        };
+        let reset_latch = latched && self.latched_ticks >= 2;
+        if reset_latch {
+            self.latched_ticks = 0;
+        }
+        if weather_showing {
+            self.last_seen = None;
+            self.flushed_for = None;
+            self.steady_ticks = 0;
+            self.unbalanced_ticks = 0;
+            return (reset_latch, false);
+        }
+        match current {
+            Some(snap) => {
+                let same_as_last = self.last_seen.as_ref() == Some(&snap);
+                if !same_as_last {
+                    self.flushed_for = None;
+                    self.steady_ticks = 0;
+                    self.unbalanced_ticks = 0;
+                }
+                let mut flush = false;
+                if balanced {
+                    self.unbalanced_ticks = 0;
+                    if !latched && same_as_last {
+                        self.steady_ticks = self.steady_ticks.saturating_add(1);
+                        if self.flushed_for.as_ref() != Some(&snap) || self.steady_ticks >= 10 {
+                            self.flushed_for = Some(snap.clone());
+                            self.steady_ticks = 0;
+                            flush = true;
+                        }
+                    }
+                } else {
+                    self.steady_ticks = 0;
+                    self.unbalanced_ticks = self.unbalanced_ticks.saturating_add(1);
+                }
+                self.last_seen = Some(snap);
+                (reset_latch, flush)
+            }
+            None => {
+                self.last_seen = None;
+                self.flushed_for = None;
+                self.steady_ticks = 0;
+                self.unbalanced_ticks = 0;
+                (reset_latch, false)
+            }
+        }
+    }
+}
+
 /// Parse `"actual"`, `"actual|feels"`, or `"actual|feels|A 85"` into frames.
 /// Any frame starting with `'A'`/`'a'` (AQI) turns off the degree symbol;
 /// the second numeric frame blinks the degree symbol ("feels like").
@@ -231,6 +334,8 @@ struct AppState {
     /// bumps it, superseded ramps notice and stop drawing.
     sunrise_gen: Arc<AtomicU64>,
     ambient_weather: Mutex<Option<AmbientWeather>>,
+    /// 1 Hz sync-latch / idle-flush bookkeeping.
+    clock_sync_tracker: Mutex<ClockSyncTracker>,
 }
 
 // ---------------------------------------------------------------------------
@@ -813,9 +918,7 @@ fn tick_once(state: &Arc<AppState>) {
             blank_clock(state);
         }
     }
-    if !clock_active(state) {
-        hw::reset_clock_sync_if_latched(&state.profile);
-    }
+    tick_clock_sync_heal(state);
     tick_ambient_weather(state);
     if !state.profile.capabilities.has_proximity {
         refresh_gauges(
@@ -863,6 +966,59 @@ fn tick_once(state: &Arc<AppState>) {
         }
     }
     refresh_gauges(state, lux_sample, Some(diff));
+}
+
+/// 1 Hz clock sync heal.
+///
+/// (1) A stuck stock-`maind` sync latch (`<model>:sync:clock-0/1` left at
+/// `"1"`) is cleared only after `"1"` has been seen on 2 consecutive
+/// ticks, so a 1 Hz tick is unlikely to race a mid-transaction bulk commit.
+///
+/// (2) Once the clock is idle (no clock effect, no weather animation) and
+/// the colon pair is balanced AND unchanged for a full tick, the kernel
+/// `chip->br_buf` is re-committed with exactly one atomic bulk flush -
+/// healing any `maind` SMP kworker race on `p3`/`q3` within 1 s. A redraw
+/// (changed snapshot) re-arms the debounce, and a still-steady display is
+/// re-flushed every 10 balanced ticks as a safety net. All transitions
+/// live in [`ClockSyncTracker::observe`]; this tick only reads sysfs and
+/// applies the returned side effects.
+fn tick_clock_sync_heal(state: &Arc<AppState>) {
+    // Consistent lock order: ambient_weather before arbiter.
+    let weather_showing = {
+        let aw = lk(&state.ambient_weather);
+        aw.as_ref().and_then(|e| e.showing.as_ref()).is_some()
+    };
+    let idle = !clock_active(state);
+    let latched = idle && hw::is_clock_sync_latched(&state.profile);
+
+    // Skip the snapshot when the heal path cannot act on it (not idle,
+    // weather showing, no clock, no latch), but still run `observe()` with
+    // no snapshot so the tracker state resets cleanly.
+    let (current, balanced) = if idle && !weather_showing && state.profile.capabilities.has_clock {
+        let names = hw::clock_led_names(&state.profile);
+        if names.has_sync_latch {
+            let snap = hw::snapshot_clock(&state.profile);
+            let balanced = snap
+                .as_ref()
+                .is_some_and(|s| hw::clock_colons_balanced(&names, s));
+            (snap, balanced)
+        } else {
+            (None, true)
+        }
+    } else {
+        (None, true)
+    };
+
+    let (reset_latch, flush) = {
+        let mut tracker = lk(&state.clock_sync_tracker);
+        tracker.observe(idle, weather_showing, latched, current, balanced)
+    };
+    if reset_latch {
+        hw::reset_clock_sync_if_latched(&state.profile);
+    }
+    if flush {
+        hw::flush_clock_sync_buffer(&state.profile);
+    }
 }
 
 fn tick_ambient_weather(state: &Arc<AppState>) {
@@ -961,6 +1117,16 @@ fn tick_ambient_weather(state: &Arc<AppState>) {
             entry.last_idle_snap = None;
             return;
         };
+        // Never snapshot a torn mid-animation frame: the colon pair must
+        // be balanced before weather can start. A display that has been
+        // unbalanced for >= 3 heal ticks is treated as the real state and
+        // weather may proceed over it.
+        if !hw::clock_colons_balanced(&hw::clock_led_names(&state.profile), &snap)
+            && lk(&state.clock_sync_tracker).unbalanced_ticks < 3
+        {
+            entry.last_idle_snap = None;
+            return;
+        }
         if entry.last_idle_snap.as_ref() != Some(&snap) {
             entry.last_idle_snap = Some(snap);
             return;
@@ -1101,6 +1267,7 @@ fn main() {
         conns: Arc::new(AtomicUsize::new(0)),
         sunrise_gen: Arc::new(AtomicU64::new(0)),
         ambient_weather: Mutex::new(None),
+        clock_sync_tracker: Mutex::new(ClockSyncTracker::new()),
     });
 
     let ticker_state = Arc::clone(&state);
@@ -1132,6 +1299,77 @@ mod tests {
         assert!(bearer_ok(&h, "secret"));
         assert!(!bearer_ok(&h, "secres")); // same length, wrong content
         assert!(!bearer_ok(&h, "secretx")); // length leak must still fail
+    }
+
+    #[test]
+    fn clock_sync_tracker_redraw_debounce_and_periodic_flush() {
+        let mk = |v: &str| hw::ClockSnapshot {
+            leds: vec![
+                ("p3".to_string(), v.to_string()),
+                ("q3".to_string(), v.to_string()),
+            ],
+            max_brightness: v.parse().unwrap(),
+        };
+
+        let mut t = ClockSyncTracker::new();
+        t.latched_ticks = 5;
+        assert_eq!(
+            t.observe(false, false, true, Some(mk("255")), true),
+            (false, false)
+        );
+        assert_eq!(t.latched_ticks, 0);
+        assert!(t.last_seen.is_none() && t.flushed_for.is_none());
+
+        let (reset, flush) = t.observe(true, false, true, None, true);
+        assert!(!reset && !flush);
+        let (reset, _) = t.observe(true, false, true, None, true);
+        assert!(reset);
+        assert_eq!(t.latched_ticks, 0);
+
+        let (reset, flush) = t.observe(true, false, false, Some(mk("255")), true);
+        assert!(!reset && !flush);
+        let (_, flush) = t.observe(true, false, false, Some(mk("255")), true);
+        assert!(flush);
+
+        for _ in 0..9 {
+            let (_, flush) = t.observe(true, false, false, Some(mk("255")), true);
+            assert!(!flush);
+        }
+        let (_, flush) = t.observe(true, false, false, Some(mk("255")), true);
+        assert!(flush);
+
+        let (_, flush) = t.observe(true, false, false, Some(mk("180")), true);
+        assert!(!flush);
+        let (_, flush) = t.observe(true, false, false, Some(mk("180")), true);
+        assert!(flush);
+
+        let (_, flush) = t.observe(true, false, false, Some(mk("255")), false);
+        assert!(!flush);
+        assert_eq!(t.unbalanced_ticks, 1);
+        let (_, flush) = t.observe(true, false, false, Some(mk("255")), false);
+        assert!(!flush);
+        assert_eq!(t.unbalanced_ticks, 2);
+        let (_, flush) = t.observe(true, false, false, Some(mk("255")), true);
+        assert!(flush);
+        assert_eq!(t.unbalanced_ticks, 0);
+
+        let mut t2 = ClockSyncTracker::new();
+        t2.observe(true, false, false, Some(mk("255")), true);
+        for _ in 0..3 {
+            let (_, flush) = t2.observe(true, false, false, Some(mk("255")), false);
+            assert!(!flush);
+        }
+        assert_eq!(t2.unbalanced_ticks, 3);
+
+        let (reset, flush) = t2.observe(true, true, true, Some(mk("255")), true);
+        assert!(!reset && !flush);
+        assert!(t2.last_seen.is_none() && t2.flushed_for.is_none());
+        assert_eq!(t2.steady_ticks, 0);
+        assert_eq!(t2.unbalanced_ticks, 0);
+
+        let (reset, flush) = t2.observe(true, false, false, None, true);
+        assert!(!reset && !flush);
+        assert!(t2.last_seen.is_none());
     }
 
     #[test]

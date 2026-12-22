@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.2] - 2026-12-22
+
+### Fixed
+- `station-hw`: wrap multi-LED 7-segment clock updates (`restore_clock_snapshot`, `render_clock_temp_at_brightness`, `set_clock_degree`) in serialized `<model>:sync:clock-0/1` `1 -> 0` hardware bulk-commit transactions matching `leds-yandex-aw21036` and `leds-aw2101x`, preventing per-channel `system_wq` kworker races that intermittently dropped one colon dot (`:` -> `.`) on Station Midi (`cucumber`).
+- `station-hw`: normalize torn colon pairs (`p3`/`q3`, `DH`/`DL`) when restoring clock snapshots, skip torn mid-animation frames before ambient weather starts, and issue an atomic idle `chip->br_buf` flush after stock `maind` animations settle.
+
 ## [0.2.1] - 2026-12-22
 
 ### Added
