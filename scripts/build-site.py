@@ -15,8 +15,8 @@ SITE = ROOT / "site"
 CHANGELOG = ROOT / "CHANGELOG.md"
 
 REPO = "station-suite"
-VERSION = "0.2.2"
-RELEASE_DATE = "2026-12-22"
+VERSION = "0.3.0"
+RELEASE_DATE = "2026-12-25"
 ORIGIN = "https://websanya.github.io"
 BASE_URL = f"{ORIGIN}/{REPO}/"
 RU_URL = f"{ORIGIN}/{REPO}/ru/"
@@ -60,7 +60,9 @@ CONTENT = {
         "lead": (
             "station-suite splits speaker automation in two. A 1.2 MB static binary on the device owns "
             "the LED ring, 7-segment clock, and proximity sensor, while a server-side MCP daemon handles "
-            "news digests, weather, reminders, radio, and an optional Telegram pager."
+            "news digests, weather, persistent fired reminders, Adult/Child speaker profiles in SQLite, "
+            "a fast /v1/voice webhook route, radio, and the optional Telegram remote alongside the "
+            "10-tool MCP server."
         ),
         "cta_gh": "View on GitHub",
         "cta_install": "Build and deploy",
@@ -84,7 +86,7 @@ CONTENT = {
             ),
             (
                 "station-companion-mcp",
-                "Streamable HTTP MCP server exposing 10 tools. Covers multi-source RSS/Atom digests, multi-stage SQLite reminders, Radio Browser, Open-Meteo weather/AQI, and morning briefings.",
+                "Streamable HTTP MCP server exposing 10 tools, a fast /v1/voice webhook route, and Adult/Child speaker profiles in SQLite. Covers FeedKind::MtprotoRss feeds with Bearer auth and voice text cleanup, persistent fired reminders synced with the station-hw hand-wave ack gesture, multi-source RSS/Atom digests, Radio Browser, Open-Meteo weather/AQI, morning briefings, and Telegram remote buttons for ack, snooze, and profile switch.",
             ),
             (
                 "station-protocol",
@@ -125,7 +127,7 @@ CONTENT = {
             ),
             (
                 "Can I run station-companion-mcp without Telegram?",
-                "Yes. The two-way Telegram pager is gated behind the optional telegram Cargo feature and stays dormant unless TELEGRAM_BOT_TOKEN is set.",
+                "Yes. The telegram Cargo feature is optional (teloxide 0.17.0 and tg-raw v0.4.0) and stays dormant unless TELEGRAM_BOT_TOKEN is set. It adds the pager and colored inline buttons for reminders and speaker profiles.",
             ),
             (
                 "How does it stay safe when exposed on a LAN or VPN?",
@@ -138,8 +140,10 @@ CONTENT = {
         "feature_list": [
             "Zero-tokio static aarch64-musl on-device hardware daemon",
             "20s/5s/5s ambient clock, outdoor temp, feels-like, and European AQI display cycle",
-            "10-tool Streamable HTTP MCP server with RSS/Atom dedup and multi-stage SQLite reminders",
-            "Optional allowlisted two-way Telegram pager behind a Cargo feature flag",
+            "10-tool Streamable HTTP MCP server with Adult/Child speaker profiles and fast /v1/voice and /v1/voice/{station} routes",
+            "MtprotoRss feeds with Bearer auth and voice text cleanup",
+            "Persistent fired reminders synced with the station-hw hand-wave ack gesture",
+            "Optional Telegram remote buttons (ack, snooze, profile switch) behind a Cargo feature flag",
             "Fail-closed bearer authentication and Prometheus /metrics",
         ],
         "breadcrumb_home": "websanya Open Source",
@@ -160,8 +164,9 @@ CONTENT = {
         "lead": (
             "station-suite делит автоматизацию колонки на две части. Статический бинарник на 1,2 МБ "
             "прямо на устройстве управляет кольцом, 7-сегментными часами и датчиком приближения, а "
-            "серверный MCP-контур берет на себя новости, погоду, напоминания, радио и опциональный "
-            "Telegram-пейджер."
+            "серверный MCP-контур берет на себя новости, погоду, постоянные напоминания в состоянии "
+            "fired, профили Adult и Child в SQLite, быстрый вебхук /v1/voice, радио и опциональный "
+            "Telegram-пульт рядом с MCP-сервером на 10 инструментов."
         ),
         "cta_gh": "Открыть на GitHub",
         "cta_install": "Сборка и запуск",
@@ -185,7 +190,7 @@ CONTENT = {
             ),
             (
                 "station-companion-mcp",
-                "MCP-сервер на Streamable HTTP с 10 инструментами. Собирает новости из RSS/Atom, ведет многоступенчатые напоминания в SQLite, ищет радио, отдает погоду/AQI и утренний брифинг.",
+                "MCP-сервер на Streamable HTTP с 10 инструментами, быстрым маршрутом /v1/voice и профилями колонок Adult и Child в SQLite. Собирает фиды FeedKind::MtprotoRss с Bearer-авторизацией и очисткой текста под озвучку, ведет постоянные напоминания в состоянии fired, синхронные с жестом подтверждения station-hw, собирает новости из RSS/Atom, ищет радио, отдает погоду/AQI и утренний брифинг, плюс кнопки Telegram-пульта (подтверждение, отложить, смена профиля).",
             ),
             (
                 "station-protocol",
@@ -226,7 +231,7 @@ CONTENT = {
             ),
             (
                 "Можно ли запускать station-companion-mcp без Telegram?",
-                "Да. Двусторонний пейджер вынесен за Cargo-фичу telegram и не запускает опрос, пока не задан TELEGRAM_BOT_TOKEN.",
+                "Да. Пульт вынесен за опциональную Cargo-фичу telegram (teloxide 0.17.0 и tg-raw v0.4.0) и не запускается, пока не задан TELEGRAM_BOT_TOKEN. Фича добавляет пейджер и цветные инлайн-кнопки для напоминаний и профилей колонок.",
             ),
             (
                 "Как защищен доступ по локальной сети или VPN?",
@@ -239,8 +244,10 @@ CONTENT = {
         "feature_list": [
             "Статический Rust-демон aarch64-musl без Tokio для железа колонки",
             "Цикл 20/5/5 для часов, температуры, ощущается как и индекса качества воздуха AQI",
-            "MCP-сервер с 10 инструментами, дедупликацией новостей и напоминаниями в SQLite",
-            "Опциональный Telegram-пейджер с белым списком chat_id за Cargo-фичей",
+            "MCP-сервер с 10 инструментами, профилями Adult и Child и маршрутами /v1/voice и /v1/voice/{station}",
+            "Фиды MtprotoRss с Bearer-авторизацией и очисткой текста под озвучку",
+            "Постоянные напоминания в состоянии fired, синхронные с жестом подтверждения station-hw",
+            "Опциональные кнопки Telegram-пульта (подтверждение, отложить, смена профиля) за Cargo-фичей",
             "Fail-closed Bearer-авторизация и Prometheus /metrics",
         ],
         "breadcrumb_home": "websanya Open Source",
@@ -316,7 +323,7 @@ def build_json_ld(lang: str) -> str:
                 "license": "https://opensource.org/licenses/MIT",
                 "downloadUrl": f"{GH_URL}/releases",
                 "installUrl": f"{c['url']}#install",
-                "softwareRequirements": "Rooted Linux smart speaker (aarch64) and Rust 1.85+ or prebuilt binaries",
+                "softwareRequirements": "Rooted Linux smart speaker (aarch64) and Rust 1.94+ or prebuilt binaries",
                 "softwareHelp": f"{GH_URL}/blob/main/README.md",
                 "featureList": c["feature_list"],
                 "author": {"@id": PERSON_ID},
@@ -544,11 +551,13 @@ def render_sitemap() -> str:
 def render_llms() -> str:
     return f"""# {REPO}
 
-> Open-source Rust hardware daemon (aarch64-musl) and 10-tool Streamable HTTP MCP companion server by Alexander Goncharov (websanya) for rooted Linux smart speakers, verified on Yandex Station Midi (cucumber) and Station Lite 2 (plum). Runs offline-safe 7-segment clock weather cycles, multi-stage SQLite reminders, RSS/Atom news digests, and an optional Telegram pager.
+> Open-source Rust hardware daemon (aarch64-musl) and 10-tool Streamable HTTP MCP companion server by Alexander Goncharov (websanya) for rooted Linux smart speakers, verified on Yandex Station Midi (cucumber) and Station Lite 2 (plum). Runs offline-safe 7-segment clock weather cycles, Adult/Child speaker profiles, /v1/voice webhook routes, MtprotoRss feeds, persistent fired reminders, and an optional Telegram remote on teloxide 0.17.0 and tg-raw v0.4.0.
 
 ### Disambiguation and scope
 - Not affiliated with or endorsed by Yandex; codenames cucumber and plum refer to rooted Linux smart speaker hardware.
 - Assumes root shell access already exists on the speaker; ships no rooting guides, firmware dumps, or vendor audio files.
+- Built with Rust 1.94+; covers Adult/Child speaker profiles, /v1/voice webhook routes, MtprotoRss feeds, and persistent fired reminders.
+- Optional Telegram remote on teloxide 0.17.0 and tg-raw v0.4.0 behind the telegram Cargo feature.
 - Third-party tools (bt-proxy, shairport-sync, nqptp) are not bundled.
 - Release version `{VERSION}`, last updated `{RELEASE_DATE}`.
 
@@ -584,7 +593,7 @@ def render_md(lang: str) -> str:
         "",
     ]
     for name, desc in c["cards"]:
-        lines.append(f"- `{name}` — {desc}".replace(" — ", ". "))
+        lines.append(f"- `{name}`. {desc}")
     lines += [
         "",
         f"## {c['sec_clock']}",

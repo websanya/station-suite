@@ -10,7 +10,7 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 rust-version = "1.94"
-version = "0.2.2"
+version = "0.3.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/websanya/station-suite"
 authors = ["Alexander <websanya>"]
