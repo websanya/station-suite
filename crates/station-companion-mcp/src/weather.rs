@@ -84,7 +84,7 @@ pub fn is_in_quiet_hours(window: &str, now_minutes: u32) -> bool {
 }
 
 /// Map common IANA timezone names (or `±HH:MM`) to a fixed UTC offset in seconds.
-fn tz_offset_secs(tz: &str) -> i32 {
+pub(crate) fn tz_offset_secs(tz: &str) -> i32 {
     match tz.trim() {
         "Asia/Yekaterinburg" | "YEKT" => 5 * 3600,
         "Europe/Moscow" | "MSK" => 3 * 3600,
@@ -109,7 +109,7 @@ fn tz_offset_secs(tz: &str) -> i32 {
     }
 }
 
-fn current_local_minutes(tz: &str) -> u32 {
+pub(crate) fn current_local_minutes(tz: &str) -> u32 {
     let offset = Offset::from_seconds(tz_offset_secs(tz)).unwrap_or(Offset::UTC);
     let local = offset.to_datetime(Timestamp::now());
     u32::from(local.hour().unsigned_abs()) * 60 + u32::from(local.minute().unsigned_abs())
@@ -323,7 +323,7 @@ pub async fn sync_weather_once(client: &reqwest::Client, cfg: &CompanionConfig) 
     if targets.is_empty() {
         return;
     }
-    if let Some(ref quiet) = cfg.weather_quiet_hours {
+    if let Some(quiet) = cfg.effective_quiet_hours() {
         if is_in_quiet_hours(quiet, current_local_minutes(&cfg.timezone)) {
             tracing::debug!(quiet_hours = %quiet, "weather screen push paused during quiet hours");
             return;

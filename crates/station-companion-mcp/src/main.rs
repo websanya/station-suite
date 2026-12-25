@@ -6,7 +6,10 @@ mod news;
 mod store;
 #[cfg(feature = "telegram")]
 mod telegram;
+mod voice;
 mod weather;
+
+use config::StationProfile;
 
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -22,7 +25,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use station_protocol::{DeviceCommand, LedRequest, LedTarget, Priority, Rgb};
+use station_protocol::{DeviceCommand, LedRequest, LedTarget, Priority, Rgb, SpeakRequest};
 use station_telemetry::{HealthSnapshot, MetricsRegistry, TelemetryConfig};
 
 const SERVICE: &str = "station-companion-mcp";
@@ -30,6 +33,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MCP_TOKEN_ENV: &str = "COMPANION_MCP_TOKEN";
 const TICK: Duration = Duration::from_secs(8);
 const HW_FANOUT_TIMEOUT: Duration = Duration::from_secs(4);
+const HW_METRICS_TIMEOUT: Duration = Duration::from_secs(3);
+/// Сколько секунд после срабатывания продлевается кольцо напоминания.
+const REMINDER_RING_MAX_AGE_SECS: i64 = 7200;
 #[cfg(test)]
 const TOOL_NAMES: [&str; 10] = [
     "news_digest",
@@ -49,7 +55,10 @@ struct AppState {
     store: Arc<store::Store>,
     client: reqwest::Client,
     #[cfg(feature = "telegram")]
-    tg_client: reqwest::Client,
+    tg_bot: Option<telegram::CompanionBot>,
+    /// Последнее значение счетчика взмахов по каждой станции.
+    last_proximity_acks: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    reminders_active_fired: AtomicU64,
     metrics: Arc<MetricsRegistry>,
     started: Instant,
     ready: AtomicBool,
@@ -107,6 +116,14 @@ async fn metrics_handler(State(st): State<Arc<AppState>>) -> String {
          # TYPE scheduler_last_tick_age_seconds gauge\n",
     );
     out.push_str(&format!("scheduler_last_tick_age_seconds {age}\n"));
+    out.push_str(
+        "# HELP reminders_active_fired Fired reminders not yet acknowledged.\n\
+         # TYPE reminders_active_fired gauge\n",
+    );
+    out.push_str(&format!(
+        "reminders_active_fired {}\n",
+        st.reminders_active_fired.load(Ordering::Relaxed)
+    ));
     out
 }
 
@@ -149,8 +166,34 @@ fn tool(name: &str, description: &str, schema: Value) -> Value {
     json!({"name": name, "description": description, "inputSchema": schema})
 }
 
-fn tools_list(cfg: &config::CompanionConfig) -> Value {
-    let station_prop = if cfg.station_hw_urls.is_empty() {
+fn normalize_alias(caller_station: Option<&str>) -> Option<String> {
+    caller_station
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_caller_profile(st: &AppState, caller_station: Option<&str>) -> StationProfile {
+    let default = st.cfg.default_station_profile;
+    match normalize_alias(caller_station) {
+        Some(a) => st.store.get_station_profile(&a, default).unwrap_or(default),
+        None => default,
+    }
+}
+
+fn tools_list(
+    cfg: &config::CompanionConfig,
+    caller_station: Option<&str>,
+    profile: StationProfile,
+) -> Value {
+    let is_child = profile == StationProfile::Child;
+    let station_prop = if is_child {
+        match normalize_alias(caller_station) {
+            Some(a) => {
+                json!({"type": "string", "enum": [a], "description": "Только вызывающая колонка"})
+            }
+            None => json!({"type": "string", "description": "Только вызывающая колонка"}),
+        }
+    } else if cfg.station_hw_urls.is_empty() {
         json!({"type": "string", "description": "Алиас колонки из station_hw_urls или 'all' (по умолчанию вызывающая колонка)"})
     } else {
         let mut allowed: Vec<String> = cfg
@@ -166,7 +209,7 @@ fn tools_list(cfg: &config::CompanionConfig) -> Value {
             "description": "Алиас колонки или 'all' (также принимаются 'все' и 'обе'); по умолчанию вызывающая колонка"
         })
     };
-    json!({"tools": [
+    let mut list = json!({"tools": [
         tool("news_digest", "Сводка новостей из фидов companion-контура",
              json!({"type": "object", "properties": {"rubric": {"type": "string"}}})),
         tool("reminder_create", "Создать многоступенчатое напоминание",
@@ -196,7 +239,13 @@ fn tools_list(cfg: &config::CompanionConfig) -> Value {
              json!({"type": "object", "properties": {}})),
         tool("morning_briefing", "Утренний брифинг одной фразой: погода и воздух, ближайшие напоминания и главные новости",
              json!({"type": "object", "properties": {}})),
-    ]})
+    ]});
+    if is_child {
+        if let Some(tools) = list["tools"].as_array_mut() {
+            tools.retain(|t| !matches!(t["name"].as_str(), Some("pager_inbox" | "pager_send")));
+        }
+    }
+    list
 }
 
 fn pct_encode(s: &str) -> String {
@@ -246,10 +295,14 @@ async fn dispatch(
 ) -> Result<String, String> {
     // Fix #2: все reqwest-ошибки редуцируются через without_url(), чтобы
     // TELEGRAM_BOT_TOKEN (и прочие секреты в URL) не текли в логи/ответы.
+    let is_child = resolve_caller_profile(st, caller_station) == StationProfile::Child;
+    let caller_alias = normalize_alias(caller_station);
+    let caller_station = caller_alias.as_deref();
     match name {
         "news_digest" => {
             let rubric = args.get("rubric").and_then(Value::as_str);
-            let items = news::fetch_digest(&st.client, &st.cfg, rubric).await;
+            let items =
+                news::fetch_digest_for_profile(&st.client, &st.cfg, rubric, !is_child).await;
             let mut out = news::format_digest_for_llm(&items);
             out.push_str(&format!("(items: {})\n", items.len()));
             Ok(out)
@@ -270,9 +323,13 @@ async fn dispatch(
             if leads.is_empty() {
                 return Err("lead_minutes must not be empty".into());
             }
+            if is_child && caller_station.is_none() {
+                return Err("в детском профиле нужен алиас вызывающей станции".into());
+            }
+            let owner = if is_child { caller_station } else { None };
             let ids = st
                 .store
-                .add_reminder_stages(title, event, &leads)
+                .add_reminder_stages_for_station(title, event, &leads, owner)
                 .map_err(|e| e.to_string())?;
             Ok(json!({"created": ids}).to_string())
         }
@@ -282,9 +339,12 @@ async fn dispatch(
                 .and_then(Value::as_i64)
                 .unwrap_or(10)
                 .clamp(1, 100);
+            if is_child && caller_station.is_none() {
+                return Err("в детском профиле нужен алиас вызывающей станции".into());
+            }
             let rows = st
                 .store
-                .list_upcoming_reminders(limit)
+                .list_active_and_upcoming_reminders(limit, caller_station, is_child)
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::to_string(&rows).unwrap_or_default())
         }
@@ -293,7 +353,32 @@ async fn dispatch(
                 .get("id")
                 .and_then(Value::as_i64)
                 .ok_or("id required")?;
-            st.store.ack_reminder(id).map_err(|e| e.to_string())?;
+            if is_child && caller_station.is_none() {
+                return Err("в детском профиле нужен алиас вызывающей станции".into());
+            }
+            // Цели вычисляются до ack, пока напоминание еще в списке fired.
+            let fired = st
+                .store
+                .list_fired_reminders(caller_station, is_child)
+                .map_err(|e| e.to_string())?;
+            let acked = st
+                .store
+                .ack_reminder_scoped(id, caller_station, is_child)
+                .map_err(|e| e.to_string())?;
+            if !acked {
+                return Err(format!("reminder {id} not found or not accessible"));
+            }
+            let targets = if is_child {
+                st.cfg
+                    .resolve_station_hw_targets(caller_station)
+                    .unwrap_or_default()
+            } else {
+                match fired.iter().find(|r| r.id == id) {
+                    Some(r) => reminder_targets(st, r.station_alias.as_deref()),
+                    None => adult_station_targets(st),
+                }
+            };
+            send_hw_ack(st, targets).await;
             Ok(format!("reminder {id} acked"))
         }
         "radio_search" => {
@@ -322,7 +407,7 @@ async fn dispatch(
                 .filter_map(|s| {
                     let name = s.get("name")?.as_str()?;
                     let url = s.get("url_resolved").and_then(Value::as_str).unwrap_or("");
-                    Some(format!("{name} — {url}"))
+                    Some(format!("{name} - {url}"))
                 })
                 .collect();
             Ok(if lines.is_empty() {
@@ -332,6 +417,9 @@ async fn dispatch(
             })
         }
         "pager_inbox" => {
+            if is_child {
+                return Err("pager is disabled in child profile".into());
+            }
             let limit = args
                 .get("limit")
                 .and_then(Value::as_i64)
@@ -353,6 +441,9 @@ async fn dispatch(
             Ok(serde_json::to_string(&rows).unwrap_or_default())
         }
         "pager_send" => {
+            if is_child {
+                return Err("pager is disabled in child profile".into());
+            }
             #[cfg(not(feature = "telegram"))]
             {
                 let _ = args;
@@ -374,12 +465,8 @@ async fn dispatch(
                     .iter()
                     .find(|c| c.alias == alias)
                     .ok_or_else(|| format!("unknown contact alias: {alias}"))?;
-                let token = st
-                    .cfg
-                    .telegram_bot_token()
-                    .ok_or("telegram bot token not set")?;
-                telegram::send_message(&st.tg_client, &token, contact.telegram_chat_id, text)
-                    .await?;
+                let bot = st.tg_bot.as_ref().ok_or("telegram bot token not set")?;
+                telegram::send_message(bot, contact.telegram_chat_id, text).await?;
                 Ok("sent".to_string())
             }
         }
@@ -392,11 +479,21 @@ async fn dispatch(
                 serde_json::from_value(cmd_value).map_err(|e| e.to_string())?;
             // Алиас "station" в аргументах приоритетнее вызывающего алиаса
             // (путь/query); пустая строка откатывается к вызывающему.
-            let target = args
+            let requested = args
                 .get("station")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .or(caller_station);
+                .filter(|s| !s.trim().is_empty());
+            let target = if is_child {
+                let own = caller_station
+                    .filter(|a| !matches!(*a, "all" | "все" | "обе"))
+                    .ok_or("в детском профиле нужен алиас вызывающей станции")?;
+                if requested.is_some_and(|r| r.trim().to_lowercase() != own) {
+                    return Err("в детском профиле доступна только своя колонка".into());
+                }
+                Some(own)
+            } else {
+                requested.or(caller_station)
+            };
             let targets = st.cfg.resolve_station_hw_targets(target)?;
             let tok = st.cfg.station_hw_token();
             if targets.len() == 1 {
@@ -483,16 +580,22 @@ async fn dispatch(
                 )),
                 Err(e) => tracing::warn!("morning_briefing weather: {e}"),
             }
-            if let Ok(rems) = st.store.list_upcoming_reminders(5) {
-                if !rems.is_empty() {
-                    let list: Vec<String> = rems
-                        .iter()
-                        .map(|r| format!("- {} (событие {})", r.title, r.event_at_utc))
-                        .collect();
-                    sections.push(format!("НАПОМИНАНИЯ:\n{}", list.join("\n")));
+            if !is_child || caller_station.is_some() {
+                if let Ok(rems) =
+                    st.store
+                        .list_active_and_upcoming_reminders(5, caller_station, is_child)
+                {
+                    if !rems.is_empty() {
+                        let list: Vec<String> = rems
+                            .iter()
+                            .map(|r| format!("- {} (событие {})", r.title, r.event_at_utc))
+                            .collect();
+                        sections.push(format!("НАПОМИНАНИЯ:\n{}", list.join("\n")));
+                    }
                 }
             }
-            let news_items = news::fetch_digest(&st.client, &st.cfg, None).await;
+            let news_items =
+                news::fetch_digest_for_profile(&st.client, &st.cfg, None, !is_child).await;
             let top: Vec<news::NewsItem> = news_items.into_iter().take(5).collect();
             if !top.is_empty() {
                 sections.push(format!(
@@ -563,7 +666,11 @@ async fn jsonrpc_response(
             "capabilities": {"tools": {}},
             "serverInfo": {"name": SERVICE, "version": VERSION},
         }),
-        "tools/list" => tools_list(&st.cfg),
+        "tools/list" => tools_list(
+            &st.cfg,
+            caller_station,
+            resolve_caller_profile(st, caller_station),
+        ),
         "ping" => json!({}),
         "tools/call" => {
             if params.get("name").and_then(Value::as_str).is_none() {
@@ -608,7 +715,7 @@ async fn handle_mcp_request(
     st.metrics.increment_counter("mcp_requests_total", 1);
 
     // Fix #1: constant-time проверка Bearer-токена ВСЕГДА (token гарантированно
-    // непустой — fail-closed на старте).
+    // непустой: fail-closed на старте).
     let presented = bearer_from_headers(&headers);
     if !constant_time_eq(presented.as_bytes(), st.mcp_token.as_bytes()) {
         return (
@@ -673,77 +780,177 @@ async fn mcp_station_handler(
 }
 
 // ---------------------------------------------------------------------------
+// Voice
+// ---------------------------------------------------------------------------
+
+async fn handle_voice_request(
+    st: Arc<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<voice::VoiceRequest>, axum::extract::rejection::JsonRejection>,
+    caller_station: Option<&str>,
+) -> Response {
+    st.metrics.increment_counter("voice_requests_total", 1);
+    let presented = bearer_from_headers(&headers);
+    if !constant_time_eq(presented.as_bytes(), st.mcp_token.as_bytes()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let req = match payload {
+        Ok(Json(v)) => v,
+        Err(e) => {
+            let status = if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (status, Json(json!({"error": "invalid request body"}))).into_response();
+        }
+    };
+    let resp = voice::handle_voice(&st.client, &st.cfg, &st.store, caller_station, req).await;
+    Json(resp).into_response()
+}
+
+async fn voice_handler(
+    State(st): State<Arc<AppState>>,
+    query: Query<StationQuery>,
+    headers: HeaderMap,
+    payload: Result<Json<voice::VoiceRequest>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    let caller = normalize_alias(query.station.as_deref());
+    handle_voice_request(st, headers, payload, caller.as_deref()).await
+}
+
+async fn voice_station_handler(
+    State(st): State<Arc<AppState>>,
+    Path(station): Path<String>,
+    query: Query<StationQuery>,
+    headers: HeaderMap,
+    payload: Result<Json<voice::VoiceRequest>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    let caller = normalize_alias(Some(station.as_str()))
+        .or_else(|| normalize_alias(query.station.as_deref()));
+    handle_voice_request(st, headers, payload, caller.as_deref()).await
+}
+
+// ---------------------------------------------------------------------------
 // Reminder scheduler
 // ---------------------------------------------------------------------------
 
-async fn notify_station_hw(st: &Arc<AppState>, _title: &str) -> Result<(), String> {
-    let targets = st.cfg.broadcast_station_hw_targets();
-    if targets.is_empty() {
-        tracing::debug!("station-hw targets not configured; reminder ring skipped");
-        return Ok(());
+/// Только взрослые станции: сюда идут напоминания без владельца.
+fn adult_station_targets(st: &AppState) -> Vec<String> {
+    let default = st.cfg.default_station_profile;
+    if st.cfg.station_hw_urls.is_empty() {
+        return if default == StationProfile::Adult {
+            st.cfg.broadcast_station_hw_targets()
+        } else {
+            Vec::new()
+        };
     }
-    let cmd = DeviceCommand::Led(LedRequest {
+    st.cfg
+        .station_hw_urls
+        .iter()
+        .filter(|(alias, _)| {
+            matches!(
+                st.store
+                    .get_station_profile(&alias.trim().to_lowercase(), default),
+                Ok(StationProfile::Adult)
+            )
+        })
+        .map(|(_, url)| url.trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+        .collect()
+}
+
+fn reminder_targets(st: &AppState, station_alias: Option<&str>) -> Vec<String> {
+    match station_alias {
+        Some(a) => st
+            .cfg
+            .resolve_station_hw_targets(Some(a))
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "reminder station alias not resolved");
+                Vec::new()
+            }),
+        None => adult_station_targets(st),
+    }
+}
+
+fn quiet_now(cfg: &config::CompanionConfig) -> bool {
+    cfg.effective_quiet_hours().is_some_and(|window| {
+        weather::is_in_quiet_hours(window, weather::current_local_minutes(&cfg.timezone))
+    })
+}
+
+fn reminder_ring() -> DeviceCommand {
+    DeviceCommand::Led(LedRequest {
         target: LedTarget::Ring,
         color: Rgb::new(255, 170, 0),
         priority: Priority::Reminder,
         ttl_secs: 120,
         pulse: true,
-    });
-    let tok = st.cfg.station_hw_token();
+    })
+}
+
+/// Параллельно рассылает команду и возвращает станции, ответившие ok=true.
+async fn post_hw_ok(st: &AppState, targets: Vec<String>, cmd: &DeviceCommand) -> Vec<String> {
+    let token = st.cfg.station_hw_token();
     let mut set = tokio::task::JoinSet::new();
-    for (idx, base) in targets.into_iter().enumerate() {
+    for base in targets {
         let client = st.client.clone();
-        let tok = tok.clone();
+        let token = token.clone();
         let cmd = cmd.clone();
         set.spawn(async move {
-            let mut req = client
-                .post(format!("{base}/v1/command"))
-                .timeout(HW_FANOUT_TIMEOUT)
-                .json(&cmd);
-            if let Some(t) = tok.as_deref() {
-                req = req.bearer_auth(t);
-            }
-            // Fix #2: without_url() - токен station-hw не течет в ошибки.
-            let result = match req.send().await {
-                Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-                    Ok(body) => {
-                        if body.get("ok") == Some(&json!(true)) {
+            let res =
+                send_device_command(&client, token.as_deref(), &base, &cmd, HW_FANOUT_TIMEOUT)
+                    .await
+                    .and_then(|body| {
+                        let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+                        if v.get("ok") == Some(&json!(true)) {
                             Ok(())
                         } else {
-                            Err(format!(
-                                "station-hw rejected: {}",
-                                body.get("error").unwrap_or(&Value::Null)
-                            ))
+                            Err(format!("station-hw rejected: {body}"))
                         }
-                    }
-                    Err(e) => Err(format!("station-hw body: {}", e.without_url())),
-                },
-                Ok(resp) => Err(format!("station-hw status {}", resp.status())),
-                Err(e) => Err(e.without_url().to_string()),
-            };
-            (idx, result)
+                    });
+            (base, res)
         });
     }
-    let mut failures: Vec<String> = Vec::new();
-    let mut ok_count = 0usize;
+    let mut accepted = Vec::new();
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((_, Ok(()))) => ok_count += 1,
-            Ok((idx, Err(msg))) => {
-                tracing::warn!(station_idx = idx, error = %msg, "reminder ring target failed");
-                failures.push(msg);
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                tracing::warn!(error = %msg, "reminder ring task failed");
-                failures.push(msg);
-            }
+            Ok((base, Ok(()))) => accepted.push(base),
+            Ok((_, Err(e))) => tracing::warn!(error = %e, "reminder target failed"),
+            Err(e) => tracing::warn!(error = %e, "reminder task failed"),
         }
     }
-    if ok_count == 0 {
-        return Err(failures.join("; "));
+    accepted
+}
+
+async fn send_hw_ack(st: &AppState, targets: Vec<String>) {
+    let token = st.cfg.station_hw_token();
+    let mut set = tokio::task::JoinSet::new();
+    for base in targets {
+        let mut req = st
+            .client
+            .post(format!("{}/v1/ack", base.trim_end_matches('/')))
+            .timeout(HW_FANOUT_TIMEOUT);
+        if let Some(t) = token.as_deref() {
+            req = req.bearer_auth(t);
+        }
+        set.spawn(async move {
+            req.send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map(drop)
+                .map_err(|e| e.without_url().to_string())
+        });
     }
-    Ok(())
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Err(e)) = joined {
+            tracing::warn!(error = %e, "station-hw ack failed");
+        }
+    }
 }
 
 async fn fire_due_reminders(st: &Arc<AppState>) -> Result<(), String> {
@@ -753,23 +960,146 @@ async fn fire_due_reminders(st: &Arc<AppState>) -> Result<(), String> {
         .to_string();
     let due = st.store.due_reminders(&now).map_err(|e| e.to_string())?;
     for r in due {
-        // Fix #6: mark_fired только при успешном notify_station_hw; иначе warn и
-        // напоминание остаётся scheduled для следующего тика (цикл не прерывается).
-        match notify_station_hw(st, &r.title).await {
-            Ok(()) => {
-                st.store
-                    .mark_reminder_fired(r.id)
-                    .map_err(|e| e.to_string())?;
-                st.metrics.increment_counter("reminders_fired_total", 1);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    reminder = r.id,
-                    "station-hw notify failed: {e}; reminder left scheduled"
-                );
+        let quiet = quiet_now(&st.cfg);
+        let mut delivered = quiet;
+        if !quiet {
+            let targets = reminder_targets(st, r.station_alias.as_deref());
+            let accepted = post_hw_ok(st, targets, &reminder_ring()).await;
+            if !accepted.is_empty() {
+                delivered = true;
+                // Звук только тем, кто принял кольцо: без повторов на каждом тике.
+                if let Some(chime) = st
+                    .cfg
+                    .reminder_chime_url_or_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let speak = DeviceCommand::Speak(SpeakRequest {
+                        text: None,
+                        audio_url: Some(chime.to_string()),
+                        chime: true,
+                        priority: Priority::Reminder,
+                    });
+                    post_hw_ok(st, accepted, &speak).await;
+                }
             }
         }
+        #[cfg(feature = "telegram")]
+        if let Some(bot) = st.tg_bot.as_ref() {
+            let pushed: bool = telegram::push_due_reminder(bot, &st.cfg, &r).await;
+            delivered |= pushed;
+        }
+        // Fix #6: без доставки напоминание остается scheduled до следующего тика.
+        if delivered {
+            st.store
+                .mark_reminder_fired_at(r.id, &now)
+                .map_err(|e| e.to_string())?;
+            st.metrics.increment_counter("reminders_fired_total", 1);
+        } else {
+            tracing::warn!(reminder = r.id, "reminder not delivered; left scheduled");
+        }
     }
+    Ok(())
+}
+
+fn parse_proximity_acks_metric(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        if parts.next()? != "station_hw_proximity_acks_total" {
+            return None;
+        }
+        parts.next()?.parse().ok()
+    })
+}
+
+async fn fetch_proximity_acks(
+    client: &reqwest::Client,
+    token: Option<&str>,
+    base: &str,
+) -> Option<u64> {
+    let mut req = client
+        .get(format!("{}/metrics", base.trim_end_matches('/')))
+        .timeout(HW_METRICS_TIMEOUT);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let resp = req.send().await.ok()?.error_for_status().ok()?;
+    parse_proximity_acks_metric(&resp.text().await.ok()?)
+}
+
+/// Сопровождение fired: ack взмахом руки и продление кольца.
+async fn sync_fired_reminders(st: &Arc<AppState>) -> Result<(), String> {
+    let stations: Vec<(Option<String>, String)> = if st.cfg.station_hw_urls.is_empty() {
+        st.cfg
+            .broadcast_station_hw_targets()
+            .into_iter()
+            .map(|url| (None, url))
+            .collect()
+    } else {
+        st.cfg
+            .station_hw_urls
+            .iter()
+            .map(|(a, url)| (Some(a.trim().to_lowercase()), url.clone()))
+            .collect()
+    };
+    let token = st.cfg.station_hw_token();
+    for (alias, base) in stations {
+        let Some(value) = fetch_proximity_acks(&st.client, token.as_deref(), &base).await else {
+            continue;
+        };
+        let key = alias.clone().unwrap_or_else(|| base.clone());
+        let previous = st
+            .last_proximity_acks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied();
+        if previous.is_some_and(|p| value > p) {
+            let is_child = resolve_caller_profile(st, alias.as_deref()) == StationProfile::Child;
+            match st
+                .store
+                .ack_all_fired_for_station(alias.as_deref(), is_child)
+            {
+                Ok(acked) => {
+                    if !is_child && acked > 0 {
+                        send_hw_ack(st, adult_station_targets(st)).await;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "proximity ack failed");
+                    continue;
+                }
+            }
+        }
+        st.last_proximity_acks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, value);
+    }
+
+    let fired = st
+        .store
+        .list_fired_reminders(None, false)
+        .map_err(|e| e.to_string())?;
+    st.reminders_active_fired
+        .store(fired.len() as u64, Ordering::Relaxed);
+    if quiet_now(&st.cfg) {
+        return Ok(());
+    }
+    let now = jiff::Timestamp::now().as_second();
+    let mut targets = std::collections::BTreeSet::new();
+    for r in &fired {
+        let young = r
+            .fired_at_utc
+            .as_deref()
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            .is_some_and(|t| now - t.as_second() < REMINDER_RING_MAX_AGE_SECS);
+        if young {
+            targets.extend(reminder_targets(st, r.station_alias.as_deref()));
+        }
+    }
+    post_hw_ok(st, targets.into_iter().collect(), &reminder_ring()).await;
     Ok(())
 }
 
@@ -809,7 +1139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Fix #1: fail-closed startup — без непустого COMPANION_MCP_TOKEN сервер не стартует.
+    // Fix #1: fail-closed startup, без непустого COMPANION_MCP_TOKEN сервер не стартует.
     let mcp_token = std::env::var(MCP_TOKEN_ENV)
         .ok()
         .filter(|v| !v.is_empty())
@@ -831,7 +1161,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let store = Arc::new(store::Store::open(db_path)?);
     #[cfg(feature = "telegram")]
-    let tg_client = telegram::build_telegram_client(cfg.telegram_proxy_url.as_deref())?;
+    let tg_bot = match cfg.telegram_bot_token() {
+        Some(tg_token) => Some(telegram::build_companion_bot(
+            &tg_token,
+            cfg.telegram_proxy_url.as_deref(),
+        )?),
+        None => None,
+    };
 
     let direct_client = reqwest::Client::builder().no_proxy().build()?;
     let state = Arc::new(AppState {
@@ -839,7 +1175,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store,
         client: direct_client,
         #[cfg(feature = "telegram")]
-        tg_client,
+        tg_bot,
+        last_proximity_acks: std::sync::Mutex::new(std::collections::HashMap::new()),
+        reminders_active_fired: AtomicU64::new(0),
         metrics: MetricsRegistry::new(SERVICE, VERSION, option_env!("GIT_SHA").unwrap_or("dev")),
         started: Instant::now(),
         ready: AtomicBool::new(true),
@@ -849,23 +1187,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Optional two-way Telegram pager bot (only starts if feature=telegram and TELEGRAM_BOT_TOKEN is set).
     #[cfg(feature = "telegram")]
-    if let Some(tg_token) = state.cfg.telegram_bot_token() {
-        let tg_client = state.tg_client.clone();
+    if let Some(bot) = state.tg_bot.clone() {
         let hw_client = state.client.clone();
         let cfg_clone = state.cfg.clone();
         let store_clone = Arc::clone(&state.store);
         let metrics_clone = Arc::clone(&state.metrics);
         tracing::info!("telegram pager bot enabled");
         tokio::spawn(async move {
-            telegram::run_polling_loop(
-                tg_client,
-                hw_client,
-                cfg_clone,
-                store_clone,
-                metrics_clone,
-                tg_token,
-            )
-            .await;
+            telegram::run_polling_loop(bot, hw_client, cfg_clone, store_clone, metrics_clone).await;
         });
     } else {
         tracing::debug!("telegram bot token not set; pager polling disabled");
@@ -881,6 +1210,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tick.tick().await;
                 if let Err(e) = fire_due_reminders(&st).await {
                     tracing::warn!("reminder tick: {e}");
+                }
+                if let Err(e) = sync_fired_reminders(&st).await {
+                    tracing::warn!("fired reminder sync: {e}");
                 }
                 st.scheduler_last_tick_secs
                     .store(st.started.elapsed().as_secs(), Ordering::Relaxed);
@@ -910,6 +1242,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/mcp/{station}",
             post(mcp_station_handler).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
+        .route(
+            "/v1/voice",
+            post(voice_handler).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/v1/voice/{station}",
+            post(voice_station_handler).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .with_state(Arc::clone(&state));
 
     let listen = state.cfg.listen.clone();
@@ -936,7 +1276,9 @@ mod tests {
             store: Arc::new(store::Store::open_in_memory().unwrap()),
             client: reqwest::Client::new(),
             #[cfg(feature = "telegram")]
-            tg_client: reqwest::Client::new(),
+            tg_bot: None,
+            last_proximity_acks: Default::default(),
+            reminders_active_fired: AtomicU64::new(0),
             metrics: MetricsRegistry::new(SERVICE, VERSION, "test"),
             started: Instant::now(),
             ready: AtomicBool::new(true),
@@ -949,6 +1291,76 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
         h
+    }
+
+    #[tokio::test]
+    async fn child_profile_hides_pager_and_isolates_station() {
+        let mut s = test_state().clone_app_state_for_test();
+        s.cfg.default_station_profile = StationProfile::Child;
+        for alias in ["kids", "living"] {
+            s.cfg
+                .station_hw_urls
+                .insert(alias.into(), "http://127.0.0.1:1".into());
+        }
+        let st = Arc::new(s);
+
+        let child = tools_list(&st.cfg, Some("kids"), StationProfile::Child);
+        let adult = tools_list(&st.cfg, Some("kids"), StationProfile::Adult);
+        assert_eq!(child["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(adult["tools"].as_array().unwrap().len(), 10);
+
+        for name in ["pager_inbox", "pager_send"] {
+            let res = call_tool(&st, &json!({"name": name}), Some("kids")).await;
+            assert_eq!(res["isError"], json!(true));
+        }
+        for station in ["all", "все", "обе", "living"] {
+            let res = dispatch(
+                &st,
+                "station_control",
+                &json!({"command": test_command_json(), "station": station}),
+                Some("kids"),
+            )
+            .await;
+            assert!(res.unwrap_err().contains("детском профиле"));
+        }
+        let res = dispatch(
+            &st,
+            "station_control",
+            &json!({"command": test_command_json()}),
+            None,
+        )
+        .await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn voice_requires_bearer() {
+        let st = test_state();
+        let request = || -> voice::VoiceRequest {
+            serde_json::from_value(json!({"text": "который час", "dry_run": true})).unwrap()
+        };
+        for (headers, expected) in [
+            (HeaderMap::new(), StatusCode::UNAUTHORIZED),
+            (auth_headers("Bearer test-token"), StatusCode::OK),
+        ] {
+            let resp = voice_handler(
+                State(Arc::clone(&st)),
+                Query(StationQuery { station: None }),
+                headers,
+                Ok(Json(request())),
+            )
+            .await
+            .into_response();
+            assert_eq!(resp.status(), expected);
+        }
+    }
+
+    #[test]
+    fn proximity_acks_metric_is_parsed() {
+        let text = "# TYPE station_hw_proximity_acks_total counter\n\
+                    station_hw_proximity_acks_total 7\n";
+        assert_eq!(parse_proximity_acks_metric(text), Some(7));
+        assert_eq!(parse_proximity_acks_metric("other_total 3\n"), None);
     }
 
     #[tokio::test]
@@ -1090,7 +1502,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    /// Fix #2: reqwest-ошибки редуцируются через without_url() — секреты и URL
+    /// Fix #2: reqwest-ошибки редуцируются через without_url(): секреты и URL
     /// не попадают в текст ошибки.
     #[tokio::test]
     async fn reqwest_error_redacts_url() {
@@ -1105,8 +1517,8 @@ mod tests {
         assert!(!redacted.contains("api_key"));
     }
 
-    /// Fix #6: при сбое notify_station_hw напоминание НЕ помечается fired
-    /// и остаётся scheduled для следующего тика.
+    /// Fix #6: при сбое доставки напоминание НЕ помечается fired
+    /// и остается scheduled для следующего тика.
     #[tokio::test]
     async fn failed_station_notify_keeps_reminder_scheduled() {
         let st = test_state();
@@ -1391,7 +1803,9 @@ impl AppState {
             store: Arc::new(store::Store::open_in_memory().unwrap()),
             client: reqwest::Client::new(),
             #[cfg(feature = "telegram")]
-            tg_client: reqwest::Client::new(),
+            tg_bot: None,
+            last_proximity_acks: Default::default(),
+            reminders_active_fired: AtomicU64::new(0),
             metrics: MetricsRegistry::new(SERVICE, VERSION, "test"),
             started: Instant::now(),
             ready: AtomicBool::new(true),

@@ -1,3 +1,12 @@
 # OSV-Scanner configuration.
-# All security vulnerabilities and advisories are strictly blocking.
+# Only RustSec informational `unmaintained` notices (no CVE, no CVSS, no fix)
+# forced by upstream crates (teloxide 0.17.0) are listed here.
+# All actual security vulnerabilities remain strictly blocking.
 
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "Informational unmaintained notice for chrono (no security vulnerability); required by teloxide 0.17.0 public API."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0173"
+reason = "Informational unmaintained notice for proc-macro-error2 (compile-time proc-macro only, no runtime exposure); transitive via teloxide -> aquamarine."

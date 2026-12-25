@@ -1,16 +1,17 @@
 //! Конфигурация station-companion-mcp (TOML).
 //!
 //! Секреты НИКОГДА не читаются из TOML: только из переменных окружения
-//! (`RSS_BRIDGE_TOKEN`, `STATION_HW_TOKEN`, `COMPANION_MCP_TOKEN`, а также
-//! env-имя из `telegram_bot_token_env`).
+//! (`RSS_BRIDGE_TOKEN`, `STATION_HW_TOKEN`, `TG_RSS_TOKEN`, `COMPANION_MCP_TOKEN`,
+//! а также env-имя из `telegram_bot_token_env` и `bearer_token_env` у фидов).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const RSS_BRIDGE_TOKEN_ENV: &str = "RSS_BRIDGE_TOKEN";
 pub const STATION_HW_TOKEN_ENV: &str = "STATION_HW_TOKEN";
+pub const TG_RSS_TOKEN_ENV: &str = "TG_RSS_TOKEN";
 
 fn default_listen() -> String {
     // Fix #8: ноль приватных IP в OSS-коде — только loopback по умолчанию.
@@ -29,12 +30,41 @@ fn default_telegram_bot_token_env() -> String {
     "TELEGRAM_BOT_TOKEN".to_string()
 }
 
+/// Профиль станции: взрослый или детский. Управляет adult-фильтрацией фидов
+/// в дайджесте и видимостью напоминаний.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StationProfile {
+    #[default]
+    Adult,
+    Child,
+}
+
+#[allow(dead_code)]
+impl StationProfile {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StationProfile::Adult => "adult",
+            StationProfile::Child => "child",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_lowercase().as_str() {
+            "adult" => Some(StationProfile::Adult),
+            "child" => Some(StationProfile::Child),
+            _ => None,
+        }
+    }
+}
+
 /// Источник фидов/лент companion-контура.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeedKind {
     Rss,
     TelegramBridge,
+    MtprotoRss,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -44,6 +74,12 @@ pub struct FeedConfig {
     pub rubric: String,
     pub target: String,
     pub kind: FeedKind,
+    /// Фид только для взрослых: скрывается при include_adult == false.
+    #[serde(default)]
+    pub adult: bool,
+    /// Имя переменной окружения с bearer-токеном фида (опционально).
+    #[serde(default)]
+    pub bearer_token_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -66,6 +102,9 @@ pub struct CompanionConfig {
     pub db_path: String,
 
     pub rss_bridge_base_url: Option<String>,
+    /// Базовый URL MtprotoRss-сервиса: к нему дописывается `feed.target`,
+    /// если target не является полным http(s):// URL.
+    pub mtproto_rss_base_url: Option<String>,
     #[allow(dead_code)]
     pub snapcast_rpc_url: Option<String>,
     pub station_hw_url: Option<String>,
@@ -78,6 +117,10 @@ pub struct CompanionConfig {
     #[serde(default = "default_telegram_bot_token_env")]
     #[cfg_attr(not(feature = "telegram"), allow(dead_code))]
     pub telegram_bot_token_env: String,
+
+    /// Профиль станции по умолчанию: "adult" или "child".
+    #[serde(default)]
+    pub default_station_profile: StationProfile,
 
     #[serde(default)]
     pub feeds: Vec<FeedConfig>,
@@ -92,8 +135,13 @@ pub struct CompanionConfig {
     pub weather_default_lon: Option<f64>,
     /// Optional quiet window like `"23:00-07:00"` (local time) when screen weather cycle pauses.
     pub weather_quiet_hours: Option<String>,
+    /// Тихие часы companion-контура в формате `"23:00-07:00"` (локальное время);
+    /// перекрывает legacy `weather_quiet_hours`.
+    pub quiet_hours: Option<String>,
     /// European AQI threshold to display `A<val>` on the speaker clock (default 60).
     pub weather_aqi_threshold: Option<u32>,
+    /// Звук напоминаний: URL или локальный путь.
+    pub reminder_chime_url_or_path: Option<String>,
 }
 
 fn token_from_env(name: &str) -> Option<String> {
@@ -122,9 +170,33 @@ impl CompanionConfig {
         token_from_env(RSS_BRIDGE_TOKEN_ENV)
     }
 
-    /// Токен station-hw — только из env `STATION_HW_TOKEN`.
+    /// Токен station-hw - только из env `STATION_HW_TOKEN`.
     pub fn station_hw_token(&self) -> Option<String> {
         token_from_env(STATION_HW_TOKEN_ENV)
+    }
+
+    /// Тихие часы: явный `quiet_hours`, иначе legacy `weather_quiet_hours`.
+    pub fn effective_quiet_hours(&self) -> Option<&str> {
+        self.quiet_hours
+            .as_deref()
+            .or(self.weather_quiet_hours.as_deref())
+    }
+
+    /// Bearer-токен для фида: из env-имени `feed.bearer_token_env`, а для
+    /// MtprotoRss без явного env-имени - fallback на env `TG_RSS_TOKEN`.
+    pub fn feed_bearer_token(&self, feed: &FeedConfig) -> Option<String> {
+        if let Some(env_name) = feed
+            .bearer_token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return token_from_env(env_name);
+        }
+        if feed.kind == FeedKind::MtprotoRss {
+            return token_from_env(TG_RSS_TOKEN_ENV);
+        }
+        None
     }
 
     /// Решает, какие URL station-hw целевые для запроса.

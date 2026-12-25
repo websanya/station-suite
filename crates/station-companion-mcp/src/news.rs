@@ -236,6 +236,61 @@ pub fn deduplicate_items(items: Vec<NewsItem>) -> Vec<NewsItem> {
     out
 }
 
+const MEDIA_MARKERS: [&str; 7] = [
+    "[Photo]",
+    "[Document]",
+    "[Sticker]",
+    "[Contact]",
+    "[Poll]",
+    "[Link preview]",
+    "[Media]",
+];
+const VOICE_PROMO_PHRASES: [&str; 2] = ["подписаться", "подпишись"];
+
+/// Убирает медиа-заглушки, голые URL, инвайты `t.me/+` и хвостовые промо-фразы,
+/// схлопывает лишние пробелы.
+pub fn clean_for_voice(text: &str) -> String {
+    let mut s = text.to_string();
+    for m in MEDIA_MARKERS {
+        s = s.replace(m, " ");
+    }
+    let mut words: Vec<String> = s
+        .split_whitespace()
+        .filter(|w| {
+            let lw = w.to_lowercase();
+            !lw.starts_with("http://") && !lw.starts_with("https://") && !lw.starts_with("t.me/+")
+        })
+        .map(|w| w.to_string())
+        .collect();
+    while let Some(last) = words.last() {
+        let core = last
+            .to_lowercase()
+            .trim_end_matches(|c: char| !c.is_alphanumeric())
+            .to_string();
+        if VOICE_PROMO_PHRASES.contains(&core.as_str()) {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    words.join(" ")
+}
+
+/// Применяет `clean_for_voice` к title и summary; элемент отбрасывается,
+/// если после очистки оба поля пусты.
+pub fn clean_items_for_voice(items: Vec<NewsItem>) -> Vec<NewsItem> {
+    let mut out = Vec::new();
+    for mut item in items {
+        item.title = clean_for_voice(&item.title);
+        item.summary = clean_for_voice(&item.summary);
+        if item.title.is_empty() && item.summary.is_empty() {
+            continue;
+        }
+        out.push(item);
+    }
+    out
+}
+
 /// Per-call hex nonce for the untrusted-data wrapper markers.
 /// Mixes wall-clock nanos with a monotonic counter so two calls in the same
 /// process never share a nonce.
@@ -338,13 +393,29 @@ async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Resu
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Обратная совместимость: полный дайджест, adult-фиды включены.
+#[allow(dead_code)]
 pub async fn fetch_digest(
     client: &reqwest::Client,
     cfg: &CompanionConfig,
     rubric_filter: Option<&str>,
 ) -> Vec<NewsItem> {
+    fetch_digest_for_profile(client, cfg, rubric_filter, true).await
+}
+
+/// Выбирает и парсит фиды; `include_adult == false` пропускает фиды с
+/// `feed.adult == true`. Bearer-токен уходит только заголовком, не в URL.
+pub async fn fetch_digest_for_profile(
+    client: &reqwest::Client,
+    cfg: &CompanionConfig,
+    rubric_filter: Option<&str>,
+    include_adult: bool,
+) -> Vec<NewsItem> {
     let mut all: Vec<NewsItem> = Vec::new();
     for feed in &cfg.feeds {
+        if !include_adult && feed.adult {
+            continue;
+        }
         if let Some(f) = rubric_filter {
             if feed.rubric != f && !feed.rubric.eq_ignore_ascii_case(f) {
                 continue;
@@ -352,6 +423,20 @@ pub async fn fetch_digest(
         }
         let url = match feed.kind {
             FeedKind::Rss => feed.target.clone(),
+            // MtprotoRss: абсолютный URL берется как есть, иначе сборка от базы.
+            FeedKind::MtprotoRss => {
+                let target = feed.target.trim();
+                if target.starts_with("http://") || target.starts_with("https://") {
+                    target.to_string()
+                } else {
+                    let Some(base) = cfg.mtproto_rss_base_url.as_deref() else {
+                        warn!(feed = %feed.name, "mtproto_rss_base_url not configured");
+                        continue;
+                    };
+                    let base = base.trim_end_matches('/');
+                    format!("{base}/feed/{}", target.trim_start_matches('/'))
+                }
+            }
             FeedKind::TelegramBridge => {
                 let Some(base) = cfg.rss_bridge_base_url.as_deref() else {
                     warn!(feed = %feed.name, "rss_bridge_base_url not configured");
@@ -374,7 +459,17 @@ pub async fn fetch_digest(
         };
         // Fix #2: every reqwest error goes through `without_url()` so the
         // token in the query string never leaks into logs.
-        match client.get(&url).timeout(HTTP_TIMEOUT).send().await {
+        let mut req = client.get(&url).timeout(HTTP_TIMEOUT);
+        match feed.kind {
+            FeedKind::Rss | FeedKind::MtprotoRss => {
+                // Bearer-токен только через заголовок, никогда в query string.
+                if let Some(tok) = cfg.feed_bearer_token(feed) {
+                    req = req.bearer_auth(tok);
+                }
+            }
+            FeedKind::TelegramBridge => {}
+        }
+        match req.send().await {
             Ok(resp) if resp.status().is_success() => {
                 match read_body_capped(resp, MAX_FEED_BODY_BYTES).await {
                     Ok(xml) => {
@@ -404,7 +499,8 @@ pub async fn fetch_digest(
             Err(e) => warn!(feed = %feed.name, "feed fetch error: {}", e.without_url()),
         }
     }
-    match tokio::task::spawn_blocking(move || deduplicate_items(all)).await {
+    // Голосовая очистка и дедупликация в блокирующем пуле.
+    match tokio::task::spawn_blocking(move || deduplicate_items(clean_items_for_voice(all))).await {
         Ok(items) => items,
         Err(e) => {
             warn!(error = %e, "deduplicate task failed");
@@ -526,5 +622,50 @@ mod tests {
         assert_eq!(buf, b"abc");
         assert!(append_capped(&mut buf, b"d", 4).is_ok());
         assert_eq!(buf.len(), 4);
+    }
+
+    #[test]
+    fn clean_for_voice_strips_media_urls_and_invites() {
+        let raw =
+            "[Photo] Заголовок новости https://example.com/x?a=b [Media] Подпишись! t.me/+abc";
+        assert_eq!(clean_for_voice(raw), "Заголовок новости");
+        assert_eq!(clean_for_voice("[Sticker] [Document]"), "");
+        assert_eq!(
+            clean_for_voice("Текст [Contact] [Poll] [Link preview] [Media]"),
+            "Текст"
+        );
+    }
+
+    #[test]
+    fn clean_for_voice_trailing_promo_only_at_end() {
+        assert_eq!(clean_for_voice("Новый выпуск. Подпишись"), "Новый выпуск.");
+        assert_eq!(
+            clean_for_voice("Новость. Подписаться. Подпишись"),
+            "Новость."
+        );
+        let mid = "Подписаться на канал. Новый выпуск уже в эфире";
+        assert!(clean_for_voice(mid).starts_with("Подписаться"));
+    }
+
+    #[test]
+    fn clean_items_for_voice_drops_fully_empty_items() {
+        let items = vec![
+            NewsItem {
+                source: "src".into(),
+                rubric: "tech".into(),
+                title: "[Sticker]".into(),
+                summary: "".into(),
+            },
+            NewsItem {
+                source: "src".into(),
+                rubric: "tech".into(),
+                title: "Обычный заголовок".into(),
+                summary: "https://t.me/preview t.me/+xyz".into(),
+            },
+        ];
+        let out = clean_items_for_voice(items);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].title, "Обычный заголовок");
+        assert_eq!(out[0].summary, "");
     }
 }
