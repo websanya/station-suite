@@ -1368,6 +1368,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir -- test-only temporary directory
         let dir = std::env::temp_dir().join(format!(
             "station-radio-{tag}-{}-{nanos}",
             std::process::id()

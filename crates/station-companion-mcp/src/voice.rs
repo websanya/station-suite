@@ -1120,6 +1120,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir -- test-only temporary directory
         let dir = std::env::temp_dir().join(format!("voice-radio-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(dir.join("test.m3u8"), playlist(&base, false)).expect("playlist");
