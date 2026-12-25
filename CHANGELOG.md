@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.4.0] - 2026-12-26
+
+### Для пользователей
+- Свой список радиостанций в обычных плейлистах, изменения подхватываются без перезапуска.
+- Голосовые команды на русском и английском для колонки, напоминаний и радио.
+- Включение группы станций, переход к следующей и возврат к последней.
+- Вопросы о том, какая это станция и что сейчас играет.
+- В детском профиле доступны только станции, отмеченные как безопасные для детей.
+- Станции из вашего списка по замыслу имеют приоритет над встроенным FM-радио ассистента.
+
+### Added
+- Radio catalog engine in `station-companion-mcp` with a `[radio]` section (`dir`, `search`, `country`, `mirrors`, rejecting unknown keys via `deny_unknown_fields`) and an optional `default_language` setting (`en` or `ru`).
+- Local M3U/M3U8 directory loader with 20s hot reload by file metadata, UTF-8 BOM and CRLF support, quoted commas in `#EXTINF`, and fallback URLs from a repeated `tvg-id`.
+- Multilingual aliases, `tvg-name`, group aliases, bilingual group synonyms (talk, news, music, kids, jazz, rock, classical, chill, ambient, electronic), and an explicit `child-safe="true"` allowlist flag (off by default).
+- Duplicate alias warnings (the first file wins) and rejection of HLS playlists (`#EXT-X-TARGETDURATION`, `#EXT-X-STREAM-INF`) as catalog files.
+- Public example catalog in `config/radio/public-radio.example.m3u8` (SomaFM Groove Salad, SomaFM Drone Zone, Radio Paradise Main Mix, WFMU Freeform, FIP Jazz). The binary bundles no commercial broadcaster URLs.
+- CLI flags `--radio-check` and `--radio-import <query>` (with `--group`, `--file`, `--aliases`, `--child-safe`, collision-safe `tvg-id` suffixes, and atomic temp-file writes) that run before the `COMPANION_MCP_TOKEN` check.
+- Trust-aware SSRF validation after DNS resolution, with pinned addresses and manual redirects for server-side stream preflight and ICY requests. Radio Browser streams, `rb-uuid` catalog entries (unless `allow-lan="true"` is set), and external redirects must resolve to public IPs (including blocking `192.0.0.0/24`, 6to4 `2002::/16`, and Teredo `2001::/32`). Hand-authored catalog entries without `rb-uuid` may use LAN or WireGuard addresses, while link-local, unspecified, multicast, and broadcast stay blocked.
+- On-demand stream preflight (1.2s per URL, 3.0s shared total budget across candidates) and bounded ICY `StreamTitle` lookup (UTF-8 with a CP1251 fallback, stripped and capped to 200 characters).
+- Persistent per-speaker `radio_sessions` table in SQLite (`station_id`, `station_name`, `group_name`, `stream_url`, `child_safe`, `updated_at`).
+- MCP tools `radio_list` (optional `group`) and `radio_now` (reports the last started station with `updated_at` and optional `icy` title wrapped in per-call nonce markers).
+- `radio_plays_total` counter in `station-companion-mcp` `/metrics` (counts radio play responses issued).
+
+### Changed
+- The MCP server now exposes 12 tools to the Adult profile and 10 to the Child profile.
+- `radio_search` checks the local catalog first, validates Radio Browser URLs against public IPs, sanitizes station names (200 chars), returns `stream_id` in the `companion:radio:<id>` form, and wraps results in per-call nonce markers.
+- Radio Browser search uses `/json/stations/search` without `hidebroken=true`, boosts exact normalized names and the optional country, prefers MP3, AAC, and AAC+, unconditionally filters `.pls`, `.asx`, `.m3u`, `.m3u8`, and `.xspf` wrappers and playlist content types, rejects non-public literal IP hosts, and expands Russian genre and brand names to English.
+- `/v1/voice` and `/v1/voice/{station}` handle hardware, reminder ack, and radio intents in Russian and English, with the language taken from `req.lang`, the script, or `default_language`.
+- Radio playback sets `active=true`. Non-radio commands and non-fatal radio errors keep `req.active`, so nightlight, clock, and ack commands leave the radio session alone.
+- Bare "stop", "стоп", "pause", and "пауза" return `handled: false`, so stock firmware handles alarms and stops.
+- Voice parsing strips the leading wake word, polite filler, and a trailing duration before radio queries.
+
+### Fixed
+- Child profile isolation for `/v1/voice/{station}` and the MCP radio tools. Both are limited to `child-safe="true"` catalog entries, Radio Browser is disabled, and a SQLite error falls back to Child.
+- The Apple/tonearm guard matches whole words only, so «епл» inside «теплый» or «теплая» no longer triggers it.
+
 ## [0.3.0] - 2026-12-25
 
 ### Для пользователей

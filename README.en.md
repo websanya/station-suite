@@ -13,17 +13,19 @@ The workspace has four crates:
 - `station-protocol` defines the wire commands, priority arbitration order, and TOML hardware profiles (`profiles/cucumber.toml`, `profiles/plum.toml`).
 - `station-telemetry` provides structured JSON logging, `/healthz`, `/readyz`, and Prometheus `/metrics`.
 - `station-hw` runs on the speaker as a zero-tokio static `aarch64-unknown-linux-musl` binary (~1.2 MB). It owns the RGB ring, logo, nightlight, sunrise ramp, proximity sensor, and 4-digit 7-segment display.
-- `station-companion-mcp` runs on a server and exposes 10 MCP tools to your voice bridge.
+- `station-companion-mcp` runs on a server and exposes 12 MCP tools (10 for the Child profile) to your voice bridge.
 
 ## What it does
 
 During daytime hours the clock cycles through 20 seconds of stock time, 5 seconds of outdoor temperature, and (when the gap is at least 2°C) 5 seconds of feels-like temperature with a blinking degree LED. When European AQI crosses your threshold, a 5-second `A 55` frame joins the cycle. Before drawing, `station-hw` snapshots the live LED brightness and checks two consecutive ticks for stability; if stock firmware takes over the display (volume, timer, animation), restore is skipped. Inside the configured quiet window (such as `23:00-07:00`), the display stays on the stock clock.
 
-The companion server exposes 10 MCP tools:
+The companion server exposes 12 MCP tools (10 in the `Child` profile):
 
 - `news_digest` fetches RSS/Atom feeds and optional RSS-Bridge channels, strips ad markers, deduplicates items by Jaccard overlap, and wraps feed text in per-call nonce delimiters.
 - `reminder_create`, `reminder_list`, and `reminder_ack` store multi-stage reminders in SQLite (for example, the evening before and one hour ahead).
-- `radio_search` queries Radio Browser for stream URLs.
+- `radio_search` checks the local catalog first, then Radio Browser (filtering non-public IPs), returns `stream_id` in the `companion:radio:<id>` form, and wraps metadata in per-call nonce markers.
+- `radio_list` lists catalog stations (the `group` argument is optional).
+- `radio_now` reports the last started station (`updated_at`) and, with `icy: true`, looks up the ICY track title (capped at 200 chars and wrapped in per-call nonce markers).
 - `weather_details` and `morning_briefing` pull temperature, wind, pressure in mmHg, 12-hour precipitation probability, and European AQI from Open-Meteo.
 - `station_control` forwards hardware commands to `station-hw` (for multi-speaker setups define `[station_hw_urls]`, point each speaker at `/mcp/<alias>`, and optionally pass `station` or `"all"`; reminder and pager LED pulses broadcast best-effort to every configured speaker).
 - `pager_inbox` and `pager_send` provide an optional two-way Telegram pager behind a strict `chat_id` allowlist and a dedicated SOCKS5 proxy. It sits behind the default `telegram` Cargo feature and only polls when `TELEGRAM_BOT_TOKEN` is set.
@@ -31,10 +33,38 @@ The companion server exposes 10 MCP tools:
 Beyond the MCP tools:
 
 - `Adult` and `Child` profiles are stored in SQLite.
-- The fast voice routes `/v1/voice` and `/v1/voice/{station}` take requests separately from MCP; the second one targets a specific speaker by alias.
+- The fast voice routes `/v1/voice` and `/v1/voice/{station}` take Russian and English requests separately from MCP. The second one targets a specific speaker by alias.
 - The `FeedKind::MtprotoRss` source type reads [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/) feeds with Bearer authentication and cleans up news items for voice playback.
 - Fired reminders are held in the `fired` state, and the acknowledge gesture on `station-hw` is synchronized with the server.
 - A Telegram remote built on `teloxide` 0.17.0 and `tg-raw` v0.4.0 offers colored inline buttons to acknowledge a reminder (ack), postpone it (snooze), and switch the profile (profile).
+
+## Radio
+
+The catalog is configured in the `[radio]` section (`dir`, `search`, `country`, `mirrors`). The optional `default_language` setting (`en` or `ru`) picks the default language. M3U and M3U8 files are read from `dir`, and changes are picked up within about 20 seconds.
+
+The loader handles UTF-8 BOM, CRLF, quoted commas in `#EXTINF`, multilingual aliases, `tvg-name`, group aliases, and built-in bilingual genre synonyms. A repeated `tvg-id` adds a fallback URL. On a duplicate alias the first file wins (with a warning). HLS playlists are rejected. An example with public stations lives in `config/radio/public-radio.example.m3u8`.
+
+```bash
+station-companion-mcp --config companion.toml --radio-check
+station-companion-mcp --config companion.toml --radio-import "jazz"
+```
+
+Import accepts `--group`, `--file`, `--aliases`, and `--child-safe`. Both commands run before the `COMPANION_MCP_TOKEN` check.
+
+By voice you can:
+
+- play a group and move on with "next station" or «следующая станция» (while radio is active, "next" and «дальше» work too)
+- resume the last station with "play radio" or «включи радио»
+- ask "what station is this" or «какая это станция» (while radio is active, "what is playing" and «что сейчас играет» work too)
+- search with "find radio", «найди радио», or «включи радио 101» (catalog first, then Radio Browser)
+
+Short "play <X>" and «включи <X>» count as radio only when the phrase contains "radio" or FM and matches a catalog station or group, so song titles aren't intercepted. Bare "stop", "pause", «стоп», and «пауза» stay with the stock firmware.
+
+Stations in the local catalog take priority over the built-in assistant FM radio by design.
+
+The `Child` profile in `/v1/voice/{station}` and the MCP radio tools only sees stations marked `child-safe="true"`. Merging a repeated `tvg-id` fails closed for both `child-safe` and `allow-lan`. The flag is off by default, Radio Browser is disabled for children, and a SQLite error falls back to `Child`.
+
+Every stream URL is probed before playback (1.2s per URL, 3s total at most). Address checks run after DNS resolution for server-side preflight and ICY requests. Hand-authored catalog entries without `rb-uuid` may use LAN and WireGuard, while `rb-uuid` entries (unless `allow-lan="true"` is set), Radio Browser, and external redirects are limited to public IPs.
 
 ## Scope and tradeoffs
 

@@ -316,6 +316,27 @@ fn strip_fence_marker(s: &str) -> String {
     s.replace("===", "")
 }
 
+/// Single-line cleanup for external metadata: no control chars, no fence
+/// markers, at most `max_chars` Unicode scalar values.
+pub fn sanitize_untrusted_inline(s: &str, max_chars: usize) -> String {
+    let visible: String = s.chars().filter(|c| !c.is_control()).collect();
+    let capped: String = strip_fence_marker(&visible)
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect();
+    capped.trim_end().to_string()
+}
+
+/// Wraps external data in nonce-tagged untrusted-data markers.
+pub fn wrap_untrusted_for_llm(header_note: &str, body: &str) -> String {
+    let nonce = untrusted_data_nonce();
+    let safe_body = strip_fence_marker(body);
+    format!(
+        "=== BEGIN UNTRUSTED DATA {nonce} ===\n{header_note}\n{safe_body}\n=== END UNTRUSTED DATA {nonce} ===\n"
+    )
+}
+
 /// Groups items by rubric and wraps everything in an untrusted-data banner so
 /// injected instructions inside feed text are treated as data, never commands.
 pub fn format_digest_for_llm(items: &[NewsItem]) -> String {

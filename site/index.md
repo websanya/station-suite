@@ -1,13 +1,13 @@
 # station-suite
 
-station-suite splits speaker automation in two. A 1.2 MB static binary on the device owns the LED ring, 7-segment clock, and proximity sensor, while a server-side MCP daemon handles news digests, weather, persistent fired reminders, Adult/Child speaker profiles in SQLite, a fast /v1/voice webhook route, radio, and the optional Telegram remote alongside the 10-tool MCP server.
+station-suite splits speaker automation in two. A 1.2 MB static binary on the device owns the LED ring, 7-segment clock, and proximity sensor, while a server-side MCP daemon handles news digests, weather, persistent fired reminders, Adult/Child speaker profiles in SQLite, a bilingual RU/EN /v1/voice webhook route, a multilingual M3U8 radio engine with Child isolation, and the optional Telegram remote alongside the 12-tool MCP server.
 
 Tested on rooted Yandex Station Midi (cucumber) and Station Lite 2 (plum). Not affiliated with or endorsed by Yandex. Assumes you already have root access; no rooting guides or vendor firmware are included.
 
 ## Four crates, clear split
 
 - `station-hw`. Zero-tokio static aarch64-musl binary (~1.2 MB). Drives RGB rings, 4-digit 7-segment clock, nightlight, sunrise ramps, and proximity gestures with fail-closed auth.
-- `station-companion-mcp`. Streamable HTTP MCP server exposing 10 tools, a fast /v1/voice webhook route, and Adult/Child speaker profiles in SQLite. Covers FeedKind::MtprotoRss feeds with Bearer auth and voice text cleanup, persistent fired reminders synced with the station-hw hand-wave ack gesture, multi-source RSS/Atom digests, Radio Browser, Open-Meteo weather/AQI, morning briefings, and Telegram remote buttons for ack, snooze, and profile switch.
+- `station-companion-mcp`. Streamable HTTP MCP server exposing 12 tools (10 for Child), a bilingual RU/EN /v1/voice webhook route, and Adult/Child speaker profiles in SQLite. Covers a multilingual M3U8 radio catalog with radio_list and radio_now, Child radio isolation, Radio Browser for Adult, FeedKind::MtprotoRss feeds with Bearer auth and voice text cleanup, persistent fired reminders synced with the station-hw hand-wave ack gesture, multi-source RSS/Atom digests, Open-Meteo weather/AQI, morning briefings, and Telegram remote buttons for ack, snooze, and profile switch.
 - `station-protocol`. Strongly-typed wire commands, priority arbitration rules, and TOML hardware profiles (cucumber.toml, plum.toml).
 - `station-telemetry`. Structured JSON logs, /healthz, /readyz, and Prometheus /metrics shared across daemons.
 

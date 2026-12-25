@@ -12,7 +12,7 @@ Both `station-hw` and `station-companion-mcp` expose uniform observability endpo
 - `build_info{service,version,git_sha}` (gauge)
 - `process_uptime_seconds` (gauge)
 - `scheduler_last_tick_age_seconds` (gauge, `station-companion-mcp` only, detects reminder scheduler stalls)
-- `mcp_requests_total`, `mcp_responses_total`, `reminders_fired_total`, `metrics_scrapes_total` (counters, `station-companion-mcp`)
+- `mcp_requests_total`, `mcp_responses_total`, `reminders_fired_total`, `metrics_scrapes_total`, `voice_requests_total`, `radio_plays_total` (counters, `station-companion-mcp`; `radio_plays_total` counts radio play responses issued)
 
 ## Ready-to-Import Templates
 

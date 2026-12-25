@@ -1,14 +1,15 @@
 # station-suite
 
-> Open-source Rust hardware daemon (aarch64-musl) and 10-tool Streamable HTTP MCP companion server by Alexander Goncharov (websanya) for rooted Linux smart speakers, verified on Yandex Station Midi (cucumber) and Station Lite 2 (plum). Runs offline-safe 7-segment clock weather cycles, Adult/Child speaker profiles, /v1/voice webhook routes, MtprotoRss feeds, persistent fired reminders, and an optional Telegram remote on teloxide 0.17.0 and tg-raw v0.4.0.
+> Open-source Rust hardware daemon (aarch64-musl) and 12-tool Streamable HTTP MCP companion server by Alexander Goncharov (websanya) for rooted Linux smart speakers, verified on Yandex Station Midi (cucumber) and Station Lite 2 (plum). Runs offline-safe 7-segment clock weather cycles, Adult/Child speaker profiles, bilingual RU/EN /v1/voice webhook routes, a multilingual M3U8 radio engine with radio_list and radio_now, Child radio isolation, MtprotoRss feeds, persistent fired reminders, and an optional Telegram remote on teloxide 0.17.0 and tg-raw v0.4.0.
 
 ### Disambiguation and scope
 - Not affiliated with or endorsed by Yandex; codenames cucumber and plum refer to rooted Linux smart speaker hardware.
 - Assumes root shell access already exists on the speaker; ships no rooting guides, firmware dumps, or vendor audio files.
-- Built with Rust 1.94+; covers Adult/Child speaker profiles, /v1/voice webhook routes, MtprotoRss feeds, and persistent fired reminders.
+- Built with Rust 1.94+. Covers Adult/Child speaker profiles, RU/EN /v1/voice webhook routes, M3U8 radio, MtprotoRss feeds, and persistent fired reminders.
+- Local catalog stations take priority over the built-in assistant FM radio by design.
 - Optional Telegram remote on teloxide 0.17.0 and tg-raw v0.4.0 behind the telegram Cargo feature.
 - Third-party tools (bt-proxy, shairport-sync, nqptp) are not bundled.
-- Release version `0.3.0`, last updated `2026-12-25`.
+- Release version `0.4.0`, last updated `2026-12-26`.
 
 ## Project pages
 - [station-suite landing (EN)](https://websanya.github.io/station-suite/): Overview, hardware matrix, build commands, and FAQ

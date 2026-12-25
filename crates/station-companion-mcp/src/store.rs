@@ -45,6 +45,16 @@ CREATE TABLE IF NOT EXISTS station_profiles (
     profile       TEXT NOT NULL CHECK (profile IN ('adult', 'child')),
     updated_at    TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS radio_sessions (
+    station_alias TEXT PRIMARY KEY,
+    station_id    TEXT NOT NULL,
+    station_name  TEXT NOT NULL,
+    group_name    TEXT NOT NULL DEFAULT '',
+    stream_url    TEXT NOT NULL,
+    child_safe    INTEGER NOT NULL DEFAULT 0,
+    updated_at    TEXT NOT NULL
+);
 "#;
 
 #[derive(Debug)]
@@ -94,6 +104,16 @@ pub struct PagerMessage {
     pub text: String,
     pub status: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RadioSessionRow {
+    pub station_id: String,
+    pub station_name: String,
+    pub group_name: String,
+    pub stream_url: String,
+    pub child_safe: bool,
+    pub updated_at: String,
 }
 
 fn row_to_reminder(r: &Row) -> rusqlite::Result<Reminder> {
@@ -535,6 +555,78 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Last known radio session for a station (keyed by normalized alias).
+    pub fn get_radio_session(&self, station_alias: &str) -> Result<Option<RadioSessionRow>> {
+        let alias = {
+            let normalized = normalize_station(station_alias);
+            if normalized.is_empty() {
+                "default".to_string()
+            } else {
+                normalized
+            }
+        };
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT station_id, station_name, group_name, stream_url, child_safe, updated_at
+             FROM radio_sessions
+             WHERE station_alias = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![alias], |row| {
+            Ok(RadioSessionRow {
+                station_id: row.get(0)?,
+                station_name: row.get(1)?,
+                group_name: row.get(2)?,
+                stream_url: row.get(3)?,
+                child_safe: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        match rows.next() {
+            Some(r) => Ok(Some(r?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Upsert the radio session for a station (overwrite by normalized alias).
+    pub fn set_radio_session(&self, station_alias: &str, row: &RadioSessionRow) -> Result<()> {
+        let alias = {
+            let normalized = normalize_station(station_alias);
+            if normalized.is_empty() {
+                "default".to_string()
+            } else {
+                normalized
+            }
+        };
+        let updated_at = if row.updated_at.is_empty() {
+            now_utc()
+        } else {
+            row.updated_at.clone()
+        };
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO radio_sessions
+                (station_alias, station_id, station_name, group_name, stream_url, child_safe, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(station_alias) DO UPDATE SET
+                station_id = excluded.station_id,
+                station_name = excluded.station_name,
+                group_name = excluded.group_name,
+                stream_url = excluded.stream_url,
+                child_safe = excluded.child_safe,
+                updated_at = excluded.updated_at",
+            params![
+                alias,
+                row.station_id,
+                row.station_name,
+                row.group_name,
+                row.stream_url,
+                row.child_safe,
+                updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
     #[cfg_attr(not(feature = "telegram"), allow(dead_code))]
     pub fn add_pager_message(
         &self,
@@ -930,5 +1022,49 @@ mod tests {
         assert_eq!(store.ack_all_fired_for_station(None, true).unwrap(), 0);
         assert!(store.list_fired_reminders(None, false).unwrap().is_empty());
         assert_eq!(store.ack_all_fired_for_station(None, false).unwrap(), 0);
+    }
+
+    #[test]
+    fn radio_sessions_round_trip_upsert_and_alias_normalization() {
+        let store = Store::open_in_memory().unwrap();
+
+        let row = RadioSessionRow {
+            station_id: "station-42".to_string(),
+            station_name: "Jazz FM".to_string(),
+            group_name: "music".to_string(),
+            stream_url: "https://stream.example.org/jazz".to_string(),
+            child_safe: true,
+            updated_at: "2026-12-26T10:00:00Z".to_string(),
+        };
+
+        store.set_radio_session("  PLUM  ", &row).unwrap();
+        assert_eq!(store.get_radio_session("plum").unwrap(), Some(row.clone()));
+        assert_eq!(
+            store.get_radio_session("  PlUm ").unwrap(),
+            Some(row.clone())
+        );
+
+        let updated = RadioSessionRow {
+            station_name: "Classic FM".to_string(),
+            child_safe: false,
+            ..row.clone()
+        };
+        store.set_radio_session("plum", &updated).unwrap();
+        let got = store.get_radio_session("plum").unwrap().unwrap();
+        assert_eq!(got.station_name, "Classic FM");
+        assert!(!got.child_safe);
+
+        let fresh = RadioSessionRow {
+            station_id: "station-7".to_string(),
+            station_name: "News".to_string(),
+            group_name: String::new(),
+            stream_url: "https://stream.example.org/news".to_string(),
+            child_safe: false,
+            updated_at: String::new(),
+        };
+        store.set_radio_session("   ", &fresh).unwrap();
+        let got = store.get_radio_session("default").unwrap().unwrap();
+        assert_eq!(got.station_id, "station-7");
+        assert!(!got.updated_at.is_empty());
     }
 }

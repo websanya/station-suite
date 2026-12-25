@@ -15,8 +15,8 @@ SITE = ROOT / "site"
 CHANGELOG = ROOT / "CHANGELOG.md"
 
 REPO = "station-suite"
-VERSION = "0.3.0"
-RELEASE_DATE = "2026-12-25"
+VERSION = "0.4.0"
+RELEASE_DATE = "2026-12-26"
 ORIGIN = "https://websanya.github.io"
 BASE_URL = f"{ORIGIN}/{REPO}/"
 RU_URL = f"{ORIGIN}/{REPO}/ru/"
@@ -54,15 +54,15 @@ CONTENT = {
         "og_image": f"{BASE_URL}og-image.png",
         "og_alt": "station-suite Rust hardware daemon and MCP server for rooted Linux smart speakers",
         "title": "station-suite | Rust daemon and MCP server for smart speakers",
-        "description": "Rust hardware daemon (aarch64-musl) and 10-tool MCP companion server for rooted Yandex Station Midi (cucumber) and Lite 2 (plum).",
+        "description": "Rust daemon and 12-tool MCP server with M3U8 radio and RU/EN voice for rooted Yandex Station Midi (cucumber) and Lite 2 (plum).",
         "eyebrow": f"Rust workspace · v{VERSION}",
         "h1": "Rust control plane and MCP server for rooted smart speakers",
         "lead": (
             "station-suite splits speaker automation in two. A 1.2 MB static binary on the device owns "
             "the LED ring, 7-segment clock, and proximity sensor, while a server-side MCP daemon handles "
             "news digests, weather, persistent fired reminders, Adult/Child speaker profiles in SQLite, "
-            "a fast /v1/voice webhook route, radio, and the optional Telegram remote alongside the "
-            "10-tool MCP server."
+            "a bilingual RU/EN /v1/voice webhook route, a multilingual M3U8 radio engine with Child "
+            "isolation, and the optional Telegram remote alongside the 12-tool MCP server."
         ),
         "cta_gh": "View on GitHub",
         "cta_install": "Build and deploy",
@@ -86,7 +86,7 @@ CONTENT = {
             ),
             (
                 "station-companion-mcp",
-                "Streamable HTTP MCP server exposing 10 tools, a fast /v1/voice webhook route, and Adult/Child speaker profiles in SQLite. Covers FeedKind::MtprotoRss feeds with Bearer auth and voice text cleanup, persistent fired reminders synced with the station-hw hand-wave ack gesture, multi-source RSS/Atom digests, Radio Browser, Open-Meteo weather/AQI, morning briefings, and Telegram remote buttons for ack, snooze, and profile switch.",
+                "Streamable HTTP MCP server exposing 12 tools (10 for Child), a bilingual RU/EN /v1/voice webhook route, and Adult/Child speaker profiles in SQLite. Covers a multilingual M3U8 radio catalog with radio_list and radio_now, Child radio isolation, Radio Browser for Adult, FeedKind::MtprotoRss feeds with Bearer auth and voice text cleanup, persistent fired reminders synced with the station-hw hand-wave ack gesture, multi-source RSS/Atom digests, Open-Meteo weather/AQI, morning briefings, and Telegram remote buttons for ack, snooze, and profile switch.",
             ),
             (
                 "station-protocol",
@@ -140,7 +140,8 @@ CONTENT = {
         "feature_list": [
             "Zero-tokio static aarch64-musl on-device hardware daemon",
             "20s/5s/5s ambient clock, outdoor temp, feels-like, and European AQI display cycle",
-            "10-tool Streamable HTTP MCP server with Adult/Child speaker profiles and fast /v1/voice and /v1/voice/{station} routes",
+            "12-tool Streamable HTTP MCP server (10 for Child) with Adult/Child speaker profiles and bilingual RU/EN /v1/voice and /v1/voice/{station} routes",
+            "Multilingual M3U8 radio catalog with radio_list, radio_now, and Child radio isolation",
             "MtprotoRss feeds with Bearer auth and voice text cleanup",
             "Persistent fired reminders synced with the station-hw hand-wave ack gesture",
             "Optional Telegram remote buttons (ack, snooze, profile switch) behind a Cargo feature flag",
@@ -158,15 +159,16 @@ CONTENT = {
         "og_image": f"{BASE_URL}og-image-ru.png",
         "og_alt": "station-suite, Rust-демон и MCP-сервер для рутованных умных колонок на Linux",
         "title": "station-suite | Rust-демон и MCP-сервер для умных колонок",
-        "description": "Статический Rust-демон (aarch64-musl) и MCP-сервер с 10 инструментами для рутованных Яндекс Станции Миди (cucumber) и Лайт 2 (plum).",
+        "description": "Rust-демон и MCP-сервер с 12 инструментами, M3U8-радио и голосом RU/EN для рутованных Яндекс Станции Миди (cucumber) и Лайт 2 (plum).",
         "eyebrow": f"Rust workspace · v{VERSION}",
         "h1": "Rust-демон и MCP-сервер для рутованных умных колонок",
         "lead": (
             "station-suite делит автоматизацию колонки на две части. Статический бинарник на 1,2 МБ "
             "прямо на устройстве управляет кольцом, 7-сегментными часами и датчиком приближения, а "
             "серверный MCP-контур берет на себя новости, погоду, постоянные напоминания в состоянии "
-            "fired, профили Adult и Child в SQLite, быстрый вебхук /v1/voice, радио и опциональный "
-            "Telegram-пульт рядом с MCP-сервером на 10 инструментов."
+            "fired, профили Adult и Child в SQLite, двуязычный вебхук /v1/voice (RU/EN), многоязычное "
+            "M3U8-радио с изоляцией детского профиля и опциональный Telegram-пульт рядом с MCP-сервером "
+            "на 12 инструментов."
         ),
         "cta_gh": "Открыть на GitHub",
         "cta_install": "Сборка и запуск",
@@ -190,7 +192,7 @@ CONTENT = {
             ),
             (
                 "station-companion-mcp",
-                "MCP-сервер на Streamable HTTP с 10 инструментами, быстрым маршрутом /v1/voice и профилями колонок Adult и Child в SQLite. Собирает фиды FeedKind::MtprotoRss с Bearer-авторизацией и очисткой текста под озвучку, ведет постоянные напоминания в состоянии fired, синхронные с жестом подтверждения station-hw, собирает новости из RSS/Atom, ищет радио, отдает погоду/AQI и утренний брифинг, плюс кнопки Telegram-пульта (подтверждение, отложить, смена профиля).",
+                "MCP-сервер на Streamable HTTP с 12 инструментами (10 для Child), двуязычным маршрутом /v1/voice (RU/EN) и профилями колонок Adult и Child в SQLite. Ведет многоязычный M3U8-каталог радио (radio_list, radio_now, изоляция детского профиля), ищет станции в Radio Browser для Adult, собирает фиды FeedKind::MtprotoRss с Bearer-авторизацией и очисткой текста под озвучку, ведет постоянные напоминания в состоянии fired, синхронные с жестом подтверждения station-hw, собирает новости из RSS/Atom, отдает погоду/AQI и утренний брифинг, плюс кнопки Telegram-пульта (подтверждение, отложить, смена профиля).",
             ),
             (
                 "station-protocol",
@@ -244,7 +246,8 @@ CONTENT = {
         "feature_list": [
             "Статический Rust-демон aarch64-musl без Tokio для железа колонки",
             "Цикл 20/5/5 для часов, температуры, ощущается как и индекса качества воздуха AQI",
-            "MCP-сервер с 10 инструментами, профилями Adult и Child и маршрутами /v1/voice и /v1/voice/{station}",
+            "MCP-сервер с 12 инструментами (10 для Child), профилями Adult и Child и двуязычными маршрутами /v1/voice и /v1/voice/{station}",
+            "Многоязычный M3U8-каталог радио с radio_list, radio_now и изоляцией детского профиля",
             "Фиды MtprotoRss с Bearer-авторизацией и очисткой текста под озвучку",
             "Постоянные напоминания в состоянии fired, синхронные с жестом подтверждения station-hw",
             "Опциональные кнопки Telegram-пульта (подтверждение, отложить, смена профиля) за Cargo-фичей",
@@ -551,12 +554,13 @@ def render_sitemap() -> str:
 def render_llms() -> str:
     return f"""# {REPO}
 
-> Open-source Rust hardware daemon (aarch64-musl) and 10-tool Streamable HTTP MCP companion server by Alexander Goncharov (websanya) for rooted Linux smart speakers, verified on Yandex Station Midi (cucumber) and Station Lite 2 (plum). Runs offline-safe 7-segment clock weather cycles, Adult/Child speaker profiles, /v1/voice webhook routes, MtprotoRss feeds, persistent fired reminders, and an optional Telegram remote on teloxide 0.17.0 and tg-raw v0.4.0.
+> Open-source Rust hardware daemon (aarch64-musl) and 12-tool Streamable HTTP MCP companion server by Alexander Goncharov (websanya) for rooted Linux smart speakers, verified on Yandex Station Midi (cucumber) and Station Lite 2 (plum). Runs offline-safe 7-segment clock weather cycles, Adult/Child speaker profiles, bilingual RU/EN /v1/voice webhook routes, a multilingual M3U8 radio engine with radio_list and radio_now, Child radio isolation, MtprotoRss feeds, persistent fired reminders, and an optional Telegram remote on teloxide 0.17.0 and tg-raw v0.4.0.
 
 ### Disambiguation and scope
 - Not affiliated with or endorsed by Yandex; codenames cucumber and plum refer to rooted Linux smart speaker hardware.
 - Assumes root shell access already exists on the speaker; ships no rooting guides, firmware dumps, or vendor audio files.
-- Built with Rust 1.94+; covers Adult/Child speaker profiles, /v1/voice webhook routes, MtprotoRss feeds, and persistent fired reminders.
+- Built with Rust 1.94+. Covers Adult/Child speaker profiles, RU/EN /v1/voice webhook routes, M3U8 radio, MtprotoRss feeds, and persistent fired reminders.
+- Local catalog stations take priority over the built-in assistant FM radio by design.
 - Optional Telegram remote on teloxide 0.17.0 and tg-raw v0.4.0 behind the telegram Cargo feature.
 - Third-party tools (bt-proxy, shairport-sync, nqptp) are not bundled.
 - Release version `{VERSION}`, last updated `{RELEASE_DATE}`.

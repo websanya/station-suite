@@ -30,6 +30,18 @@ fn default_telegram_bot_token_env() -> String {
     "TELEGRAM_BOT_TOKEN".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_radio_mirrors() -> Vec<String> {
+    vec![
+        "https://de1.api.radio-browser.info".to_string(),
+        "https://fi1.api.radio-browser.info".to_string(),
+        "https://at1.api.radio-browser.info".to_string(),
+    ]
+}
+
 /// Профиль станции: взрослый или детский. Управляет adult-фильтрацией фидов
 /// в дайджесте и видимостью напоминаний.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -90,6 +102,28 @@ pub struct ContactConfig {
     pub telegram_chat_id: i64,
 }
 
+/// Radio directory and search configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RadioConfig {
+    pub dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub search: bool,
+    pub country: Option<String>,
+    pub mirrors: Vec<String>,
+}
+
+impl Default for RadioConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            search: true,
+            country: None,
+            mirrors: default_radio_mirrors(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompanionConfig {
     #[serde(default = "default_listen")]
@@ -121,6 +155,13 @@ pub struct CompanionConfig {
     /// Профиль станции по умолчанию: "adult" или "child".
     #[serde(default)]
     pub default_station_profile: StationProfile,
+
+    /// Optional language: "en" or "ru".
+    #[serde(default)]
+    pub default_language: Option<String>,
+
+    #[serde(default)]
+    pub radio: RadioConfig,
 
     #[serde(default)]
     pub feeds: Vec<FeedConfig>,
@@ -288,6 +329,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn example_config_parses() {
+        let raw = include_str!("../../../config/companion.example.toml");
+        toml::from_str::<CompanionConfig>(raw).expect("example config must parse");
+    }
+
+    #[test]
+    fn unknown_radio_key_is_rejected() {
+        let raw = "[radio]\ndefault_station_profile = \"child\"\n";
+        assert!(toml::from_str::<CompanionConfig>(raw).is_err());
+    }
+
+    #[test]
     fn defaults_use_loopback_listen() {
         let cfg = CompanionConfig::from_toml("").unwrap();
         assert_eq!(cfg.listen, "127.0.0.1:18105");
@@ -348,6 +401,34 @@ mod tests {
             cfg.resolve_station_hw_targets(Some("bedroom")).unwrap_err(),
             "unknown station alias: bedroom"
         );
+    }
+
+    #[test]
+    fn radio_defaults_and_custom_section_parse() {
+        let cfg = CompanionConfig::from_toml("").unwrap();
+        assert!(cfg.radio.search);
+        assert!(cfg.radio.dir.is_none());
+        assert!(cfg.radio.country.is_none());
+        assert_eq!(cfg.radio.mirrors.len(), 3);
+        assert!(cfg.default_language.is_none());
+
+        let raw = concat!(
+            "default_language = \"ru\"\n",
+            "[radio]\n",
+            "dir = \"/etc/station-companion/radio\"\n",
+            "search = false\n",
+            "country = \"RU\"\n",
+            "mirrors = [\"https://de1.api.radio-browser.info\"]\n",
+        );
+        let cfg = CompanionConfig::from_toml(raw).unwrap();
+        assert_eq!(cfg.default_language.as_deref(), Some("ru"));
+        assert_eq!(
+            cfg.radio.dir.as_deref(),
+            Some("/etc/station-companion/radio")
+        );
+        assert!(!cfg.radio.search);
+        assert_eq!(cfg.radio.country.as_deref(), Some("RU"));
+        assert_eq!(cfg.radio.mirrors.len(), 1);
     }
 
     #[test]

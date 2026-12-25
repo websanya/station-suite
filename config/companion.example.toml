@@ -9,6 +9,9 @@ listen = "127.0.0.1:18105"
 timezone = "UTC"
 db_path = "/var/lib/station-companion/companion.db"
 
+# Optional default voice reply language ("en" or "ru"); auto-detected from utterance when omitted
+# default_language = "en"
+
 # Optional RSS-Bridge base URL for public Telegram channel Atom feeds
 # rss_bridge_base_url = "http://127.0.0.1:8085/"
 
@@ -33,6 +36,18 @@ weather_aqi_threshold = 45
 # Optional SOCKS5 proxy used ONLY for Telegram Bot API (never for direct RSS or station-hw)
 # telegram_proxy_url = "socks5h://127.0.0.1:1080"
 telegram_bot_token_env = "TELEGRAM_BOT_TOKEN"
+
+# Local M3U/M3U8 radio directory (hot-reloaded every 20s) and Radio Browser fallback search.
+# Child profiles can only play catalog entries marked child-safe="true" (Radio Browser is disabled).
+[radio]
+dir = "/etc/station-companion/radio"
+search = true
+# country = "US"
+mirrors = [
+  "https://de1.api.radio-browser.info",
+  "https://fi1.api.radio-browser.info",
+  "https://at1.api.radio-browser.info",
+]
 
 [[feeds]]
 name = "Example News"

@@ -1,0 +1,28 @@
+#EXTM3U
+# Example station-companion-mcp radio catalog (listener-supported / public streams).
+# Repeat the same tvg-id to attach fallback URLs. Set child-safe="true" explicitly
+# for stations allowed under the Child speaker profile.
+#
+# Use `station-companion-mcp --config companion.toml --radio-import "Station Name" --group "Talk"`
+# to append more stations from Radio Browser into your own local M3U8 files.
+
+#EXTINF:-1 tvg-id="somafm-groove-salad" rb-uuid="960cf833-0601-11e8-ae97-52543be04c81" group-title="Chill" group-aliases="chillout;чиллаут" aliases="groove salad radio;somafm groove salad;сома фм грув салад;грув салад радио" child-safe="true",SomaFM Groove Salad
+https://ice2.somafm.com/groovesalad-128-mp3
+#EXTINF:-1 tvg-id="somafm-groove-salad" rb-uuid="962aa032-0601-11e8-ae97-52543be04c81" child-safe="true",SomaFM Groove Salad (AAC backup)
+https://ice6.somafm.com/groovesalad-128-aac
+
+#EXTINF:-1 tvg-id="somafm-drone-zone" rb-uuid="960eb2e9-0601-11e8-ae97-52543be04c81" group-title="Ambient" group-aliases="эмбиент" aliases="drone zone radio;somafm drone zone;дрон зон радио" child-safe="true",SomaFM Drone Zone
+https://ice6.somafm.com/dronezone-128-mp3
+#EXTINF:-1 tvg-id="somafm-drone-zone" rb-uuid="ae7aeb65-5a30-4848-8059-91b2bc2dcfd9" child-safe="true",SomaFM Drone Zone (256k backup)
+https://ice4.somafm.com/dronezone-256-mp3
+
+#EXTINF:-1 tvg-id="radio-paradise" rb-uuid="9617a958-0601-11e8-ae97-52543be04c81" group-title="Music" group-aliases="eclectic;музыка" aliases="radio paradise;радио парадайз",Radio Paradise Main Mix
+https://stream.radioparadise.com/mp3-128
+#EXTINF:-1 tvg-id="radio-paradise" rb-uuid="d61e880e-e8f0-11e9-a96c-52543be04c81",Radio Paradise Main Mix (AAC backup)
+http://stream-uk1.radioparadise.com/aac-320
+
+#EXTINF:-1 tvg-id="wfmu" rb-uuid="61d90ec1-615e-489b-a175-110076596a3b" group-title="Music" aliases="wfmu radio;radio wfmu;wfmu freeform;радио wfmu",WFMU Freeform
+http://stream0.wfmu.org/freeform-high.aac
+
+#EXTINF:-1 tvg-id="fip-jazz" rb-uuid="5b9ceedf-eb85-11e9-a96c-52543be04c81" group-title="Jazz" group-aliases="джаз" aliases="fip jazz;fip radio;radio fip;радио фип джаз",FIP Jazz
+http://icecast.radiofrance.fr/fipjazz-hifi.aac
