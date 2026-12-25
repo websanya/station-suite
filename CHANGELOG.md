@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `Adult` and `Child` profiles persisted in SQLite by `station-companion-mcp`.
+- Fast voice routes `/v1/voice` and `/v1/voice/{station}`.
+- `FeedKind::MtprotoRss` news source with Bearer authentication and voice-oriented news cleanup.
+- Telegram remote on `teloxide` 0.17.0 and `tg-raw` v0.4.0 with colored inline ack, snooze, and profile buttons.
+
+### Changed
+- Fired reminders are now held in the `fired` state, and the `station-hw` acknowledge gesture is synchronized with the server.
+- The deploy workflow now requires exactly one `SHA256SUMS` entry for the binary, pins provenance verification to the release tag and release workflow, swaps the binary atomically through staging files, checks `/healthz` (and `/readyz` when the baseline was ready), and rolls back without dumping service logs.
+- The deploy health check is configured with `HEALTH_BASE_URL` (default `http://127.0.0.1:18105`) in place of `HEALTHZ_URL`.
+
 ## [0.2.2] - 2026-12-22
 
 ### Fixed

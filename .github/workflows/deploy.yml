@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Published SemVer release tag to deploy (e.g. v0.1.0)"
+        description: "Published SemVer release tag to deploy (for example v0.3.0)"
         required: true
         type: string
 
@@ -17,147 +17,350 @@ concurrency:
 
 jobs:
   verify-release:
-    name: Verify Release Checksum & SLSA Provenance
+    name: Verify release artifacts
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       attestations: read
     outputs:
       release_tag: ${{ steps.validate.outputs.release_tag }}
+      binary_sha256: ${{ steps.checksum.outputs.binary_sha256 }}
     steps:
-      - name: Validate release tag format & download verified binary
+      - name: Validate release tag
         id: validate
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
         run: |
-          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid SemVer release tag: ${RELEASE_TAG}"
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::release_tag does not match the SemVer v-tag pattern: '$RELEASE_TAG'" >&2
             exit 1
           fi
-          mkdir -p release-dist
-          gh release download "${RELEASE_TAG}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --pattern "station-companion-mcp-x86_64-unknown-linux-gnu" \
-            --pattern "SHA256SUMS" \
-            --dir release-dist
-          (cd release-dist && sha256sum --ignore-missing -c SHA256SUMS)
-          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Verify SLSA build provenance attestation (public repos)
-        if: github.event.repository.private == false
+      - name: Download release assets
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.validate.outputs.release_tag }}
         run: |
-          gh attestation verify "release-dist/station-companion-mcp-x86_64-unknown-linux-gnu" \
-            --owner "${GITHUB_REPOSITORY_OWNER}"
+          mkdir -p "$RUNNER_TEMP/release"
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'station-companion-mcp-x86_64-unknown-linux-gnu' \
+            --pattern 'SHA256SUMS' \
+            --dir "$RUNNER_TEMP/release"
+
+      - name: Verify checksums
+        id: checksum
+        shell: bash
+        run: |
+          asset="station-companion-mcp-x86_64-unknown-linux-gnu"
+          sums="$RUNNER_TEMP/release/SHA256SUMS"
+          bin="$RUNNER_TEMP/release/$asset"
+          if [ ! -f "$sums" ]; then
+            echo "::error::SHA256SUMS not found among the downloaded release assets" >&2
+            exit 1
+          fi
+          if [ ! -f "$bin" ]; then
+            echo "::error::$asset not found among the downloaded release assets" >&2
+            exit 1
+          fi
+          hashes=()
+          while read -r hash name _rest; do
+            case "$name" in
+              "$asset" | "./$asset" | "*$asset")
+                hashes+=("$hash")
+                ;;
+            esac
+          done < "$sums"
+          if [ "${#hashes[@]}" -ne 1 ]; then
+            echo "::error::expected exactly 1 SHA256SUMS entry for $asset, found ${#hashes[@]}" >&2
+            exit 1
+          fi
+          expected="${hashes[0]}"
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::malformed sha256 entry in SHA256SUMS: '$expected'" >&2
+            exit 1
+          fi
+          actual="$(sha256sum "$bin")"
+          actual="${actual%% *}"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::sha256 mismatch for $asset: expected '$expected', got '$actual'" >&2
+            exit 1
+          fi
+          echo "binary_sha256=$expected" >> "$GITHUB_OUTPUT"
+
+      - name: Verify SLSA build provenance
+        if: github.event.repository.private == false
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.validate.outputs.release_tag }}
+        run: |
+          gh attestation verify "$RUNNER_TEMP/release/station-companion-mcp-x86_64-unknown-linux-gnu" \
+            --repo "$GITHUB_REPOSITORY" \
+            --source-ref "refs/tags/$RELEASE_TAG" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml"
 
   deploy:
-    name: Deploy to Production Host (manual gated)
+    name: Deploy to production
     runs-on: ubuntu-24.04
     needs: [verify-release]
+    timeout-minutes: 15
     environment: production
     permissions:
       contents: read
       attestations: read
+    env:
+      RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+      EXPECTED_SHA256: ${{ needs.verify-release.outputs.binary_sha256 }}
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+      HEALTH_BASE_URL: ${{ secrets.HEALTH_BASE_URL || vars.HEALTH_BASE_URL || 'http://127.0.0.1:18105' }}
     steps:
-      - name: Check required production environment secrets
+      - name: Validate VPS configuration
+        shell: bash
         env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
         run: |
-          missing=0
-          for var in VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS; do
-            if [ -z "${!var:-}" ]; then
-              echo "::error::Missing required production Environment secret: ${var}"
-              missing=1
+          status=0
+          for name in VPS_HOST VPS_USER VPS_PORT VPS_SSH_KEY VPS_KNOWN_HOSTS; do
+            if [ -z "${!name}" ]; then
+              echo "::error::required production secret $name is unset or empty" >&2
+              status=1
             fi
           done
-          exit "$missing"
+          if [ -z "$HEALTH_BASE_URL" ]; then
+            echo "::error::required production secret or variable HEALTH_BASE_URL is unset or empty" >&2
+            status=1
+          fi
+          for name in VPS_HOST VPS_USER VPS_PORT; do
+            value="${!name}"
+            if [ -n "$value" ] && [[ ! "$value" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+              echo "::error::$name contains shell metacharacters or whitespace" >&2
+              status=1
+            fi
+          done
+          if [[ ! "$VPS_PORT" =~ ^[0-9]+$ ]]; then
+            echo "::error::VPS_PORT must be numeric" >&2
+            status=1
+          fi
+          if [ -n "$HEALTH_BASE_URL" ] && [[ ! "$HEALTH_BASE_URL" =~ ^https?://[A-Za-z0-9._:/-]+$ ]]; then
+            echo "::error::HEALTH_BASE_URL must match ^https?://[A-Za-z0-9._:/-]+$" >&2
+            status=1
+          fi
+          exit "$status"
 
-      - name: Download & re-verify release binary
+      - name: Download and verify release binary
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p release-dist
-          gh release download "${RELEASE_TAG}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --pattern "station-companion-mcp-x86_64-unknown-linux-gnu" \
-            --pattern "SHA256SUMS" \
-            --dir release-dist
-          (cd release-dist && sha256sum --ignore-missing -c SHA256SUMS)
+          mkdir -p "$RUNNER_TEMP/release"
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'station-companion-mcp-x86_64-unknown-linux-gnu' \
+            --dir "$RUNNER_TEMP/release"
+          if [[ ! "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::binary_sha256 from verify-release is malformed: '$EXPECTED_SHA256'" >&2
+            exit 1
+          fi
+          bin="$RUNNER_TEMP/release/station-companion-mcp-x86_64-unknown-linux-gnu"
+          actual="$(sha256sum "$bin")"
+          actual="${actual%% *}"
+          if [ "$actual" != "$EXPECTED_SHA256" ]; then
+            echo "::error::downloaded binary sha256 mismatch: expected '$EXPECTED_SHA256', got '$actual'" >&2
+            exit 1
+          fi
 
-      - name: Re-verify SLSA build provenance attestation (public repos)
+      - name: Verify SLSA build provenance
         if: github.event.repository.private == false
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh attestation verify "release-dist/station-companion-mcp-x86_64-unknown-linux-gnu" \
-            --owner "${GITHUB_REPOSITORY_OWNER}"
+          gh attestation verify "$RUNNER_TEMP/release/station-companion-mcp-x86_64-unknown-linux-gnu" \
+            --repo "$GITHUB_REPOSITORY" \
+            --source-ref "refs/tags/$RELEASE_TAG" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml"
 
-      - name: Configure pinned SSH client
+      - name: Stage SSH credentials
+        shell: bash
         env:
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
         run: |
           umask 077
-          mkdir -p ~/.ssh
-          printf '%s\n' "${VPS_SSH_KEY}" > ~/.ssh/deploy_key
-          printf '%s\n' "${VPS_KNOWN_HOSTS}" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
+          mkdir -p "$RUNNER_TEMP/ssh"
+          printf '%s\n' "$VPS_SSH_KEY" > "$RUNNER_TEMP/ssh/deploy_key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$RUNNER_TEMP/ssh/known_hosts"
+          chmod 600 "$RUNNER_TEMP/ssh/deploy_key"
+          chmod 600 "$RUNNER_TEMP/ssh/known_hosts"
 
-      - name: Upload, switch & verify healthz (with automatic rollback)
-        env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          HEALTHZ_URL: ${{ vars.HEALTHZ_URL || 'http://127.0.0.1:18105/healthz' }}
-          RELEASE_TAG: ${{ needs.verify-release.outputs.release_tag }}
+      # The sudoers rules are wildcard-free and expect VPS_USER=gha-station-deploy.
+      - name: Deploy over SSH
+        shell: bash
         run: |
-          SSH_OPTS=(-i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15 -p "${VPS_PORT}")
-          SCP_OPTS=(-i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15 -P "${VPS_PORT}")
-
-          scp "${SCP_OPTS[@]}" release-dist/station-companion-mcp-x86_64-unknown-linux-gnu "${VPS_USER}@${VPS_HOST}:/tmp/station-companion-mcp.new"
-
-          # shellcheck disable=SC2029
-          ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" 'bash -s --' "${HEALTHZ_URL}" "${RELEASE_TAG}" <<'REMOTE'
           set -euo pipefail
-          HEALTHZ_URL="$1"
-          RELEASE_TAG="$2"
-          BIN="/usr/local/bin/station-companion-mcp"
-          SVC="station-companion-mcp"
+          port="${VPS_PORT:-22}"
+          target="$VPS_USER@$VPS_HOST"
+          ssh_opts=(
+            -i "$RUNNER_TEMP/ssh/deploy_key"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$RUNNER_TEMP/ssh/known_hosts"
+            -o ConnectTimeout=15
+            -o ServerAliveInterval=15
+            -o ServerAliveCountMax=4
+          )
+          bin="$RUNNER_TEMP/release/station-companion-mcp-x86_64-unknown-linux-gnu"
 
-          if [ -f "${BIN}" ]; then
-            sudo cp -a "${BIN}" "${BIN}.prev"
+          if ! scp "${ssh_opts[@]}" -P "$port" "$bin" "$target:station-companion-mcp.upload"; then
+            # shellcheck disable=SC2029
+            ssh "${ssh_opts[@]}" -p "$port" "$target" 'rm -f -- "$HOME/station-companion-mcp.upload"' || true
+            exit 1
           fi
-          sudo install -m 0755 /tmp/station-companion-mcp.new "${BIN}"
-          rm -f /tmp/station-companion-mcp.new
-          sudo systemctl restart "${SVC}"
 
-          ok=0
-          for _ in $(seq 1 10); do
-            if curl -fsS --max-time 3 "${HEALTHZ_URL}" >/dev/null 2>&1; then
-              ok=1
-              break
+          remote_cmd="bash -s -- $(printf '%q' "$EXPECTED_SHA256") $(printf '%q' "$HEALTH_BASE_URL") $(printf '%q' "$RELEASE_TAG")"
+          # shellcheck disable=SC2029
+          ssh "${ssh_opts[@]}" -p "$port" "$target" "$remote_cmd" <<'REMOTE'
+          set -euo pipefail
+
+          remote_tmp="$HOME/station-companion-mcp.upload"
+          expected_sha256="$1"
+          health_base_url="$2"
+          release_tag="$3"
+
+          trap 'rm -f -- "$remote_tmp" || true; sudo -n /usr/bin/rm -f -- /usr/local/bin/.station-companion-mcp.stage /usr/local/bin/.station-companion-mcp.prev.stage /usr/local/bin/.station-companion-mcp.rb.stage || true' EXIT
+
+          # 1) Verify the uploaded binary before touching anything.
+          actual="$(sha256sum "$remote_tmp" | cut -d' ' -f1)"
+          if [ "$actual" != "$expected_sha256" ]; then
+            echo "checksum mismatch: expected $expected_sha256, got $actual" >&2
+            exit 1
+          fi
+
+          health_base="${health_base_url%/}"
+
+          # 2) Record baseline readiness BEFORE replacing the binary: /readyz is
+          # required during polling only if the service was already ready.
+          baseline_ready=0
+          if curl -fsS --max-time 3 "${health_base}/readyz" >/dev/null 2>&1; then
+            baseline_ready=1
+          fi
+
+          # 3) Back up the live binary only when it is healthy (or no .prev yet),
+          # so a broken live binary never overwrites a known-good .prev.
+          had_prev=0
+          if [ -e /usr/local/bin/station-companion-mcp ]; then
+            had_prev=1
+          fi
+          if [ "$had_prev" -eq 1 ]; then
+            prev_healthy=0
+            if curl -fsS --max-time 3 "${health_base}/healthz" >/dev/null 2>&1; then
+              prev_healthy=1
             fi
-            sleep 2
-          done
+            if [ "$prev_healthy" -eq 1 ] || [ ! -e /usr/local/bin/station-companion-mcp.prev ]; then
+              if sudo -n /usr/bin/install -m 0755 /usr/local/bin/station-companion-mcp /usr/local/bin/.station-companion-mcp.prev.stage &&
+                 sudo -n /usr/bin/mv -f /usr/local/bin/.station-companion-mcp.prev.stage /usr/local/bin/station-companion-mcp.prev; then
+                echo "backed up previous binary to /usr/local/bin/station-companion-mcp.prev"
+              else
+                sudo -n /usr/bin/rm -f -- /usr/local/bin/.station-companion-mcp.prev.stage || true
+                echo "failed to back up /usr/local/bin/station-companion-mcp to /usr/local/bin/station-companion-mcp.prev" >&2
+                exit 1
+              fi
+            fi
+          fi
 
-          if [ "${ok}" -ne 1 ]; then
-            echo "ERROR: ${SVC} failed ${HEALTHZ_URL} after ${RELEASE_TAG}; rolling back" >&2
-            sudo journalctl -u "${SVC}" -n 40 --no-pager >&2 || true
-            if [ -f "${BIN}.prev" ]; then
-              sudo mv "${BIN}.prev" "${BIN}"
-              sudo systemctl restart "${SVC}"
+          # 4) Atomic swap on the same directory/filesystem: stage, then mv.
+          sudo -n /usr/bin/install -m 0755 /home/gha-station-deploy/station-companion-mcp.upload /usr/local/bin/.station-companion-mcp.stage
+          sudo -n /usr/bin/mv -f /usr/local/bin/.station-companion-mcp.stage /usr/local/bin/station-companion-mcp
+
+          # 5) Restart; a failed restart must trigger rollback (set -e must not skip it).
+          restart_ok=0
+          if ! sudo -n /usr/bin/systemctl restart station-companion-mcp.service; then
+            restart_ok=0
+          else
+            restart_ok=1
+          fi
+
+          # 6) Health poll (only when the restart happened): up to 30 attempts x 2s.
+          # /healthz always; /readyz only when the baseline was already ready.
+          deploy_ok=0
+          if [ "$restart_ok" -eq 1 ]; then
+            poll_ok=0
+            for ((attempt = 1; attempt <= 30; attempt++)); do
+              if curl -fsS --max-time 3 "${health_base}/healthz" >/dev/null 2>&1; then
+                if [ "$baseline_ready" -eq 1 ]; then
+                  if curl -fsS --max-time 3 "${health_base}/readyz" >/dev/null 2>&1; then
+                    poll_ok=1
+                  fi
+                else
+                  poll_ok=1
+                fi
+              fi
+              if [ "$poll_ok" -eq 1 ]; then
+                break
+              fi
+              if [ "$attempt" -lt 30 ]; then
+                sleep 2
+              fi
+            done
+            if [ "$poll_ok" -eq 1 ]; then
+              deploy_ok=1
+            fi
+          fi
+
+          # 7) Rollback path: safe systemd status only (no log dump, so private
+          # bind URLs never leak into public Actions logs), atomic restore of
+          # .prev via staging, then re-poll /healthz.
+          if [ "$deploy_ok" -ne 1 ]; then
+            echo "deploy failed for $release_tag (restart_ok=$restart_ok)" >&2
+            sudo -n /usr/bin/systemctl show -p ActiveState,SubState,Result,ExecMainStatus,ExecMainCode station-companion-mcp.service >&2 || true
+
+            if [ -e /usr/local/bin/station-companion-mcp.prev ]; then
+              if sudo -n /usr/bin/install -m 0755 /usr/local/bin/station-companion-mcp.prev /usr/local/bin/.station-companion-mcp.rb.stage &&
+                 sudo -n /usr/bin/mv -f /usr/local/bin/.station-companion-mcp.rb.stage /usr/local/bin/station-companion-mcp; then
+                sudo -n /usr/bin/systemctl restart station-companion-mcp.service || true
+                echo "rolled back to /usr/local/bin/station-companion-mcp.prev" >&2
+                rb_ok=0
+                for ((attempt = 1; attempt <= 15; attempt++)); do
+                  if curl -fsS --max-time 3 "${health_base}/healthz" >/dev/null 2>&1; then
+                    rb_ok=1
+                    break
+                  fi
+                  if [ "$attempt" -lt 15 ]; then
+                    sleep 2
+                  fi
+                done
+                if [ "$rb_ok" -eq 1 ]; then
+                  echo "post-rollback /healthz: ok" >&2
+                else
+                  echo "post-rollback /healthz: still failing" >&2
+                fi
+              else
+                sudo -n /usr/bin/rm -f -- /usr/local/bin/.station-companion-mcp.rb.stage || true
+                echo "rollback staging failed; /usr/local/bin/station-companion-mcp left as-is" >&2
+              fi
+            elif [ "$had_prev" -eq 0 ]; then
+              sudo -n /usr/bin/systemctl stop station-companion-mcp.service || true
+              sudo -n /usr/bin/rm -f -- /usr/local/bin/station-companion-mcp || true
+              echo "first-time deploy failed; removed /usr/local/bin/station-companion-mcp" >&2
+            else
+              echo "no /usr/local/bin/station-companion-mcp.prev available for rollback" >&2
             fi
             exit 1
           fi
-          echo "Deploy verified healthy: ${SVC} ${RELEASE_TAG}"
+
+          echo "deploy ok: $release_tag"
           REMOTE
 
-      - name: Clean up SSH key material
+      - name: Clean up runner artifacts
         if: always()
-        run: rm -rf ~/.ssh/deploy_key ~/.ssh/known_hosts
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/ssh" "$RUNNER_TEMP/release"
