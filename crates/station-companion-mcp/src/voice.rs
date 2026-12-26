@@ -215,16 +215,38 @@ pub fn classify_voice_command(text: &str) -> Option<VoiceCommand> {
         b,
         duration_secs: secs(600),
     };
-    let off = |v: &str| matches!(v, "выключи" | "погаси" | "отключи");
+    let on = |v: &str| matches!(v, "включи" | "включить");
+    let off = |v: &str| {
+        matches!(
+            v,
+            "выключи" | "выключить" | "погаси" | "погасить" | "отключи" | "отключить"
+        )
+    };
+    let start = |v: &str| matches!(v, "включи" | "включить" | "запусти" | "запустить");
+    let stop = |v: &str| {
+        matches!(
+            v,
+            "выключи"
+                | "выключить"
+                | "останови"
+                | "остановить"
+                | "отключи"
+                | "отключить"
+        )
+    };
+    let light = |v: &str| matches!(v, "зажги" | "зажечь");
     let words: Vec<&str> = base.split(' ').collect();
 
     // Команды с необязательной длительностью.
     match words.as_slice() {
-        ["включи", "ночник"]
-        | ["включи", "теплый", "ночник"]
-        | ["теплый", "ночник"]
+        [v, "ночник"] | [v, "теплый", "ночник"] | [v, "ночник", "на", "колонке"] if on(v) =>
+        {
+            return Some(C::NightlightOn {
+                duration_secs: secs(120),
+            });
+        }
+        ["теплый", "ночник"]
         | ["ночник", "на", "колонке"]
-        | ["включи", "ночник", "на", "колонке"]
         | ["turn", "on", "nightlight"]
         | ["turn", "on", "the", "nightlight"]
         | ["nightlight", "on"] => {
@@ -232,17 +254,21 @@ pub fn classify_voice_command(text: &str) -> Option<VoiceCommand> {
                 duration_secs: secs(120),
             });
         }
-        ["включи" | "запусти", "рассвет"] | ["start", "sunrise"] | ["turn", "on", "sunrise"] =>
-        {
+        [v, "рассвет"] if start(v) => {
             return Some(C::SunriseStart {
                 duration_secs: secs(1800),
             });
         }
-        ["включи", color, "подсветку"] => return color_rgb(color).map(ring),
+        ["start", "sunrise"] | ["turn", "on", "sunrise"] => {
+            return Some(C::SunriseStart {
+                duration_secs: secs(1800),
+            });
+        }
+        [v, color, "подсветку"] if on(v) => return color_rgb(color).map(ring),
         ["turn", "on", color, "light" | "ring"] => return color_rgb(color).map(ring),
         ["set", "ring", "to", color] => return color_rgb(color).map(ring),
-        ["зажги", "кольцо"] => return Some(ring((255, 147, 41))),
-        ["зажги", "кольцо", color] | ["зажги", color, "кольцо"] => {
+        [v, "кольцо"] if light(v) => return Some(ring((255, 147, 41))),
+        [v, "кольцо", color] | [v, color, "кольцо"] if light(v) => {
             return color_rgb(color).map(ring);
         }
         _ => {}
@@ -259,12 +285,14 @@ pub fn classify_voice_command(text: &str) -> Option<VoiceCommand> {
         | ["nightlight", "off"] => return Some(C::NightlightOff),
         [v, "подсветку" | "кольцо"] if off(v) => return Some(C::RingOff),
         ["turn", "off", "light" | "ring"] => return Some(C::RingOff),
-        ["выключи" | "останови" | "отключи", "рассвет"]
-        | ["stop", "sunrise"]
-        | ["turn", "off", "sunrise"] => return Some(C::SunriseStop),
+        [v, "рассвет"] if stop(v) => return Some(C::SunriseStop),
+        ["stop", "sunrise"] | ["turn", "off", "sunrise"] => return Some(C::SunriseStop),
         _ => {}
     }
-    let weather = base.strip_prefix("покажи ").unwrap_or(&base);
+    let weather = base
+        .strip_prefix("покажи ")
+        .or_else(|| base.strip_prefix("показать "))
+        .unwrap_or(&base);
     if matches!(
         weather,
         "погода на часах"
@@ -281,15 +309,21 @@ pub fn classify_voice_command(text: &str) -> Option<VoiceCommand> {
     }
     match base.as_str() {
         "переключи на наушники"
+        | "переключить на наушники"
         | "переключи звук на наушники"
+        | "переключить звук на наушники"
         | "включи наушники"
+        | "включить наушники"
         | "switch to headphones"
         | "switch audio to headphones" => {
             return Some(C::AudioOutput(AudioOutputMode::BluetoothHeadphones));
         }
         "верни звук на колонку"
+        | "вернуть звук на колонку"
         | "переключи на колонку"
+        | "переключить на колонку"
         | "переключи звук на колонку"
+        | "переключить звук на колонку"
         | "switch to speaker"
         | "switch audio to speaker" => {
             return Some(C::AudioOutput(AudioOutputMode::Speaker));
@@ -303,8 +337,17 @@ pub fn classify_voice_command(text: &str) -> Option<VoiceCommand> {
         _ => {}
     }
     if let [verb, middle @ .., last] = words.as_slice() {
-        if matches!(*verb, "закрой" | "подтверди" | "погаси" | "отметь")
-            && matches!(*last, "напоминание" | "напоминания")
+        if matches!(
+            *verb,
+            "закрой"
+                | "закрыть"
+                | "подтверди"
+                | "подтвердить"
+                | "погаси"
+                | "погасить"
+                | "отметь"
+                | "отметить"
+        ) && matches!(*last, "напоминание" | "напоминания")
             && middle.iter().all(|w| matches!(*w, "это" | "все"))
         {
             return Some(C::ReminderAck);
@@ -336,7 +379,10 @@ fn strip_radio_word(t: &str) -> Option<&str> {
 }
 
 fn explicit_query(s: &str) -> Option<String> {
-    if let Some(tail) = s.strip_prefix("включи радио 101") {
+    let tail_101 = s
+        .strip_prefix("включи радио 101")
+        .or_else(|| s.strip_prefix("включить радио 101"));
+    if let Some(tail) = tail_101 {
         if tail.is_empty() {
             return Some("101.ru".into());
         }
@@ -346,9 +392,13 @@ fn explicit_query(s: &str) -> Option<String> {
     }
     [
         "включи интернет радио ",
+        "включить интернет радио ",
         "включи интернет-радио ",
+        "включить интернет-радио ",
         "найди радиостанцию ",
+        "найти радиостанцию ",
         "найди радио ",
+        "найти радио ",
         "play internet radio ",
         "find radio station ",
         "find radio ",
@@ -544,9 +594,18 @@ fn resolve_radio_action(
         });
     }
 
-    let rest = ["включи ", "поставь ", "play ", "put on "]
-        .iter()
-        .find_map(|p| base.strip_prefix(p))?;
+    let rest = [
+        "включи ",
+        "включить ",
+        "поставь ",
+        "поставить ",
+        "запусти ",
+        "запустить ",
+        "play ",
+        "put on ",
+    ]
+    .iter()
+    .find_map(|p| base.strip_prefix(p))?;
     if matches!(rest, "радио" | "последнее радио" | "radio" | "last radio") {
         return resume_target(catalog, session(), is_child).map(RadioAction::Play);
     }
@@ -769,7 +828,9 @@ async fn run_hw(
 }
 
 async fn play_target(
+    cfg: &CompanionConfig,
     store: &Store,
+    relay: &radio::RadioRelay,
     caller: Option<&str>,
     lang: Lang,
     active: bool,
@@ -799,10 +860,18 @@ async fn play_target(
     if let Err(e) = store.set_radio_session(caller.unwrap_or_default(), &row) {
         tracing::warn!(error = %e, "radio session not saved");
     }
+    // В сессии остается адрес источника (для ICY), колонке уходит ссылка релея.
+    // LAN-доверие не переходит на другую схему, хост или порт после редиректа.
+    let relay_trusted = target.trusted && target.urls.iter().any(|u| radio::same_origin(u, &url));
+    let play_url = relay.register_stream(
+        cfg.effective_radio_stream_base_url().as_deref(),
+        &url,
+        relay_trusted,
+    );
     let name = target.name;
     VoiceResponse {
         audio: Some(VoiceAudio {
-            url,
+            url: play_url,
             live: true,
             title: name.clone(),
             stream_id: Some(format!("companion:radio:{}", target.station_id)),
@@ -821,6 +890,7 @@ async fn run_radio(
     client: &reqwest::Client,
     cfg: &CompanionConfig,
     store: &Store,
+    relay: &radio::RadioRelay,
     caller: Option<&str>,
     is_child: bool,
     lang: Lang,
@@ -828,7 +898,9 @@ async fn run_radio(
     action: RadioAction,
 ) -> VoiceResponse {
     match action {
-        RadioAction::Play(target) => play_target(store, caller, lang, active, target).await,
+        RadioAction::Play(target) => {
+            play_target(cfg, store, relay, caller, lang, active, target).await
+        }
         RadioAction::Search { query, enabled } => {
             if is_child {
                 return say(
@@ -866,7 +938,7 @@ async fn run_radio(
                 child_safe: false,
                 pre_probed: Some(url),
             };
-            play_target(store, caller, lang, active, target).await
+            play_target(cfg, store, relay, caller, lang, active, target).await
         }
         RadioAction::Info {
             session,
@@ -975,6 +1047,7 @@ pub async fn handle_voice(
     cfg: &CompanionConfig,
     store: &Store,
     catalog: &RadioCatalogHandle,
+    relay: &radio::RadioRelay,
     caller_station: Option<&str>,
     req: VoiceRequest,
 ) -> VoiceResponse {
@@ -1031,7 +1104,10 @@ pub async fn handle_voice(
         );
     }
     if let Some(action) = action {
-        return run_radio(client, cfg, store, caller, is_child, lang, active, action).await;
+        return run_radio(
+            client, cfg, store, relay, caller, is_child, lang, active, action,
+        )
+        .await;
     }
     let Some(cmd) = command else {
         return VoiceResponse {
@@ -1074,6 +1150,7 @@ mod tests {
         cfg: CompanionConfig,
         store: Store,
         catalog: RadioCatalogHandle,
+        relay: radio::RadioRelay,
         dir: PathBuf,
         server: tokio::task::JoinHandle<()>,
         base: String,
@@ -1130,6 +1207,7 @@ mod tests {
             cfg,
             store: Store::open_in_memory().expect("store"),
             catalog: RadioCatalogHandle::load_from_dir(&dir),
+            relay: radio::RadioRelay::new(),
             dir,
             server,
             base,
@@ -1150,11 +1228,66 @@ mod tests {
                 &self.cfg,
                 &self.store,
                 &self.catalog,
+                &self.relay,
                 Some("kitchen"),
                 req,
             )
             .await
         }
+    }
+
+    #[tokio::test]
+    async fn infinitive_russian_commands() {
+        check(
+            "включить теплый ночник",
+            C::NightlightOn { duration_secs: 120 },
+        );
+        check("выключить ночник", C::NightlightOff);
+        check("показать погоду на часах", C::WeatherOnClock);
+        check(
+            "запустить рассвет",
+            C::SunriseStart {
+                duration_secs: 1800,
+            },
+        );
+        check("остановить рассвет", C::SunriseStop);
+        check("закрыть все напоминания", C::ReminderAck);
+        check(
+            "переключить на наушники",
+            C::AudioOutput(AudioOutputMode::BluetoothHeadphones),
+        );
+
+        let f = fixture("infinitive", StationProfile::Adult).await;
+        let text = "Алиса, включить разговорное радио";
+        assert!(f.ask(text, false, true).await.handled);
+        let played = f.ask(text, false, false).await;
+        assert!(played.active && played.audio.is_some());
+        assert!(
+            f.ask("включить интернет радио jazz", false, true)
+                .await
+                .handled
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_rewrites_audio_url_but_preserves_session_upstream_url() {
+        let mut f = fixture("relay", StationProfile::Adult).await;
+        f.cfg.radio.stream_base_url = Some("http://198.51.100.10:18105".into());
+        let resp = f.ask("включи радио Маяк", false, false).await;
+        let url = resp.audio.expect("audio").url;
+        let ticket = url
+            .strip_prefix("http://198.51.100.10:18105/v1/radio/stream/")
+            .expect("relay url");
+        assert!(ticket.ends_with(".mp3"), "{url}");
+        let session = f
+            .store
+            .get_radio_session("kitchen")
+            .expect("store")
+            .expect("session");
+        assert_eq!(session.stream_url, format!("{}/s0", f.base));
+        let entry = f.relay.lookup(ticket).expect("ticket");
+        assert_eq!(entry.upstream_url, session.stream_url);
+        assert!(entry.trusted_local);
     }
 
     #[test]

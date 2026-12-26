@@ -9,7 +9,7 @@
 - Local catalog stations take priority over the built-in assistant FM radio by design.
 - Optional Telegram remote on teloxide 0.17.0 and tg-raw v0.4.0 behind the telegram Cargo feature.
 - Third-party tools (bt-proxy, shairport-sync, nqptp) are not bundled.
-- Release version `0.4.0`, last updated `2026-12-26`.
+- Release version `0.4.1`, last updated `2026-12-26`.
 
 ## Project pages
 - [station-suite landing (EN)](https://websanya.github.io/station-suite/): Overview, hardware matrix, build commands, and FAQ

@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.4.1] - 2026-12-26
+
+### Для пользователей
+- Потоки интернет-радио теперь проходят через встроенный прокси без ICY-метаданных, чтобы колонка стабильно воспроизводила Icecast и совместимые с HTTP/1.x SHOUTcast-потоки.
+- Голосовые команды на русском понимают форму с инфинитивом («включить разговорное радио», «включить теплый ночник», «выключить ночник», «показать погоду на часах»).
+
+### Added
+- Bounded ICY-free HTTP stream relay in `station-companion-mcp` (`GET` and `HEAD /v1/radio/stream/{ticket}`, optional `.mp3`/`.aac`/`.ogg` suffix, ignores speaker query parameters such as `?vsid=`). Uses 128-bit random capability tickets (max 128, 24h sliding TTL, deduplicated with LRU eviction that skips active streams), concurrency caps of 16 streams in total and 4 per ticket, a 30s stalled-client timeout, a 12s upstream open deadline, DNS-pinned manual redirects without a total-stream timeout, and defense-in-depth `icy-metaint` byte stripping.
+- `[radio]` config options `relay` (default `true`) and optional `stream_base_url` (validated `http://` or `https://` without credentials, query, or fragment; auto-derived from `listen` when bound to a non-loopback, non-wildcard IP).
+- `radio_relay_streams_total` and `radio_relay_errors_total` counters and the `radio_relay_active_streams` gauge in `/metrics`.
+
+### Changed
+- `voice::handle_voice` and `radio_search` rewrite downstream playback URLs through `/v1/radio/stream/{ticket}.mp3` when the relay is active while keeping the original upstream URL in SQLite `radio_sessions.stream_url` so `radio_now(icy=true)` keeps reporting live track titles.
+- `USER_AGENT` in `radio.rs` now uses `env!("CARGO_PKG_VERSION")` instead of a hardcoded version string.
+
+### Fixed
+- Yandex Station `audioclient` GStreamer playback failures (`GST_FLOW_NOT_NEGOTIATED (-4)` / `Can't typefind stream`) caused by `souphttpsrc` negotiating `application/x-icy` into `id3demux` on direct Icecast/SHOUTcast streams.
+- Russian infinitive voice phrasing (`включить`, `выключить`, `поставить`, `запустить`, `остановить`, `показать`, `переключить`, `закрыть`) across hardware, reminder, and radio commands.
+
 ## [0.4.0] - 2026-12-26
 
 ### Для пользователей

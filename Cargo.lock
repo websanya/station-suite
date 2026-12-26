@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "station-companion-mcp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "axum",
  "jiff 1.1.1",
@@ -1802,13 +1802,14 @@ dependencies = [
  "teloxide",
  "tg-raw",
  "tokio",
+ "tokio-stream",
  "toml",
  "tracing",
 ]
 
 [[package]]
 name = "station-hw"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1820,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "station-protocol"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1829,7 +1830,7 @@ dependencies = [
 
 [[package]]
 name = "station-telemetry"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",

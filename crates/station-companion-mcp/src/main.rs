@@ -12,15 +12,17 @@ mod weather;
 
 use config::StationProfile;
 
+use std::convert::Infallible;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -37,6 +39,8 @@ const HW_FANOUT_TIMEOUT: Duration = Duration::from_secs(4);
 const HW_METRICS_TIMEOUT: Duration = Duration::from_secs(3);
 /// Сколько секунд после срабатывания продлевается кольцо напоминания.
 const REMINDER_RING_MAX_AGE_SECS: i64 = 7200;
+/// Клиент, который столько времени не читает поток, отключается от релея.
+const RELAY_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const TOOL_NAMES: [&str; 12] = [
     "news_digest",
@@ -57,6 +61,7 @@ struct AppState {
     cfg: config::CompanionConfig,
     store: Arc<store::Store>,
     radio_catalog: Arc<radio::RadioCatalogHandle>,
+    radio_relay: Arc<radio::RadioRelay>,
     client: reqwest::Client,
     #[cfg(feature = "telegram")]
     tg_bot: Option<telegram::CompanionBot>,
@@ -69,6 +74,8 @@ struct AppState {
     scheduler_last_tick_secs: AtomicU64,
     /// Fix #1: Bearer-токен /mcp, обязательный из env `COMPANION_MCP_TOKEN`.
     mcp_token: String,
+    /// true после Ctrl+C: бесконечные потоки релея должны завершиться.
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -127,6 +134,14 @@ async fn metrics_handler(State(st): State<Arc<AppState>>) -> String {
     out.push_str(&format!(
         "reminders_active_fired {}\n",
         st.reminders_active_fired.load(Ordering::Relaxed)
+    ));
+    out.push_str(
+        "# HELP radio_relay_active_streams Radio relay streams currently open.\n\
+         # TYPE radio_relay_active_streams gauge\n",
+    );
+    out.push_str(&format!(
+        "radio_relay_active_streams {}\n",
+        st.radio_relay.active_streams()
     ));
     out
 }
@@ -280,6 +295,7 @@ async fn radio_search(
     }
     let child_only = radio_child_only(st, caller_station);
     let catalog = st.radio_catalog.snapshot();
+    let relay_base = st.cfg.effective_radio_stream_base_url();
     let mut found: Vec<Value> = catalog
         .list_stations(None, child_only)
         .into_iter()
@@ -288,7 +304,23 @@ async fn radio_search(
                 || s.keys.iter().any(|k| k.contains(&needle))
         })
         .take(10)
-        .map(|s| json!({"name": s.name, "stream_id": format!("companion:radio:{}", s.id), "urls": s.urls}))
+        .map(|s| {
+            let urls: Vec<String> = s
+                .urls
+                .iter()
+                .take(2)
+                .map(|u| {
+                    // Плейлисты релей не проигрывает, отдаем их как есть.
+                    if radio::is_playlist_url(u) {
+                        u.clone()
+                    } else {
+                        st.radio_relay
+                            .register_stream(relay_base.as_deref(), u, s.allow_lan)
+                    }
+                })
+                .collect();
+            json!({"name": s.name, "stream_id": format!("companion:radio:{}", s.id), "urls": urls})
+        })
         .collect();
     if !child_only && st.cfg.radio.search {
         match radio::search_radio_browser(&st.client, &st.cfg.radio, query, 10).await {
@@ -302,7 +334,10 @@ async fn radio_search(
                     }
                     let name = news::sanitize_untrusted_inline(&c.name, 200);
                     let id = radio::normalize_key(&name).replace(' ', "-");
-                    found.push(json!({"name": name, "stream_id": format!("companion:radio:rb:{id}"), "urls": [c.url]}));
+                    let url = st
+                        .radio_relay
+                        .register_stream(relay_base.as_deref(), &c.url, false);
+                    found.push(json!({"name": name, "stream_id": format!("companion:radio:rb:{id}"), "urls": [url]}));
                 }
             }
             Err(e) if found.is_empty() => return Err(e),
@@ -912,6 +947,7 @@ async fn handle_voice_request(
         &st.cfg,
         &st.store,
         &st.radio_catalog,
+        &st.radio_relay,
         caller_station,
         req,
     )
@@ -942,6 +978,127 @@ async fn voice_station_handler(
     let caller = normalize_alias(Some(station.as_str()))
         .or_else(|| normalize_alias(query.station.as_deref()));
     handle_voice_request(st, headers, payload, caller.as_deref()).await
+}
+
+// Radio stream relay
+
+// Без Bearer: souphttpsrc на колонке не умеет слать заголовки, а админский токен
+// в URL утек бы в логи. Правом на чтение служит случайный 128-битный тикет.
+fn radio_relay_routes() -> Router<Arc<AppState>> {
+    Router::new().route(
+        "/v1/radio/stream/{ticket}",
+        get(radio_stream_get).head(radio_stream_head),
+    )
+}
+
+fn relay_response(content_type: &str, body: Body) -> Response {
+    let content_type = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("audio/mpeg"));
+    let headers = [
+        (CONTENT_TYPE, content_type),
+        (
+            CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, no-store"),
+        ),
+        (ACCEPT_RANGES, HeaderValue::from_static("none")),
+    ];
+    (headers, body).into_response()
+}
+
+async fn radio_stream_head(
+    State(st): State<Arc<AppState>>,
+    Path(ticket): Path<String>,
+) -> Response {
+    if st.radio_relay.lookup(&ticket).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // Тело неизвестной длины, чтобы в ответе не появился Content-Length: 0.
+    let empty = tokio_stream::empty::<Result<Bytes, Infallible>>();
+    let content_type = st.radio_relay.content_type(&ticket);
+    relay_response(&content_type, Body::from_stream(empty))
+}
+
+/// Завершается по сигналу остановки. Без отправителя сигнала не будет никогда.
+async fn shutdown_requested(mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    if shutdown.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn radio_stream_get(State(st): State<Arc<AppState>>, Path(ticket): Path<String>) -> Response {
+    let Some(entry) = st.radio_relay.lookup(&ticket) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(guard) = st.radio_relay.try_acquire_stream(&ticket) else {
+        st.metrics.increment_counter("radio_relay_errors_total", 1);
+        tracing::warn!("radio relay concurrency cap reached");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let opened = radio::open_relay_upstream(&entry.upstream_url, entry.trusted_local).await;
+    let radio::RelayUpstream {
+        content_type,
+        icy_metaint,
+        mut response,
+    } = match opened {
+        Ok(upstream) => upstream,
+        Err(e) => {
+            st.metrics.increment_counter("radio_relay_errors_total", 1);
+            tracing::warn!(error = %e, "radio relay upstream failed");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    st.radio_relay.set_content_type(&ticket, &content_type);
+    st.metrics.increment_counter("radio_relay_streams_total", 1);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let metrics = Arc::clone(&st.metrics);
+    let shutdown = st.shutdown_rx.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let pump = async move {
+            let mut stripper = icy_metaint.map(radio::IcyStripper::new);
+            loop {
+                let chunk = tokio::select! {
+                    () = tx.closed() => break,
+                    chunk = response.chunk() => chunk,
+                };
+                let bytes = match chunk {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => break,
+                    Err(e) => {
+                        metrics.increment_counter("radio_relay_errors_total", 1);
+                        tracing::warn!(error = %e.without_url(), "radio relay stream failed");
+                        // Ошибка в теле обрывает chunked-ответ без чистого конца.
+                        let failed = std::io::Error::other("upstream stream error");
+                        let _ =
+                            tokio::time::timeout(RELAY_SEND_TIMEOUT, tx.send(Err(failed))).await;
+                        break;
+                    }
+                };
+                let out = match stripper.as_mut() {
+                    Some(stripper) => Bytes::from(stripper.push(&bytes)),
+                    None => bytes,
+                };
+                if out.is_empty() {
+                    continue;
+                }
+                match tokio::time::timeout(RELAY_SEND_TIMEOUT, tx.send(Ok(out))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        metrics.increment_counter("radio_relay_errors_total", 1);
+                        tracing::warn!("radio relay client stalled");
+                        break;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            () = shutdown_requested(shutdown) => {}
+            () = pump => {}
+        }
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    relay_response(&content_type, Body::from_stream(stream))
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,6 +1373,25 @@ async fn sync_fired_reminders(st: &Arc<AppState>) -> Result<(), String> {
 // Entry point
 // ---------------------------------------------------------------------------
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // nosemgrep: rust.lang.security.args.args -- CLI flag parsing only, argv[0] is skipped
@@ -1322,6 +1498,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(dir) => radio::RadioCatalogHandle::load_from_dir(std::path::Path::new(dir)),
         None => radio::RadioCatalogHandle::new_empty(),
     });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     if let Some(dir) = cfg.radio.dir.as_deref() {
         radio::spawn_reload_loop(std::path::PathBuf::from(dir), Arc::clone(&radio_catalog));
     }
@@ -1329,6 +1506,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg,
         store,
         radio_catalog,
+        radio_relay: Arc::new(radio::RadioRelay::new()),
         client: direct_client,
         #[cfg(feature = "telegram")]
         tg_bot,
@@ -1339,7 +1517,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ready: AtomicBool::new(true),
         scheduler_last_tick_secs: AtomicU64::new(0),
         mcp_token,
+        shutdown_rx,
     });
+
+    if state.cfg.radio.relay && state.cfg.effective_radio_stream_base_url().is_none() {
+        tracing::warn!(
+            "radio.relay is enabled, but listen is loopback/wildcard and radio.stream_base_url is unset; returning direct upstream URLs"
+        );
+    }
 
     // Optional two-way Telegram pager bot (only starts if feature=telegram and TELEGRAM_BOT_TOKEN is set).
     #[cfg(feature = "telegram")]
@@ -1406,14 +1591,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/v1/voice/{station}",
             post(voice_station_handler).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
+        .merge(radio_relay_routes())
         .with_state(Arc::clone(&state));
 
     let listen = state.cfg.listen.clone();
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     tracing::info!(listen = %listen, "station-companion-mcp listening");
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
         })
         .await?;
     Ok(())
@@ -1431,6 +1618,7 @@ mod tests {
             cfg: config::CompanionConfig::from_toml("").unwrap(),
             store: Arc::new(store::Store::open_in_memory().unwrap()),
             radio_catalog: Arc::new(radio::RadioCatalogHandle::new_empty()),
+            radio_relay: Arc::new(radio::RadioRelay::new()),
             client: reqwest::Client::new(),
             #[cfg(feature = "telegram")]
             tg_bot: None,
@@ -1441,7 +1629,146 @@ mod tests {
             ready: AtomicBool::new(true),
             scheduler_last_tick_secs: AtomicU64::new(0),
             mcp_token: TEST_MCP_TOKEN.to_string(),
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         })
+    }
+
+    #[tokio::test]
+    async fn radio_relay_strips_icy_and_ignores_vsid() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_srv = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 512];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                assert!(n > 0, "request ended early");
+                request.extend_from_slice(&buf[..n]);
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nicy-metaint: 8\r\n\
+                        icy-name: MockFM\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(b"12345678\x01StreamTitle='T';abcdefgh\x00XYZ")
+                .await
+                .unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let st = test_state();
+        let ticket = st
+            .radio_relay
+            .register_url(&format!("http://{upstream_addr}"), true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = radio_relay_routes().with_state(Arc::clone(&st));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}/v1/radio/stream");
+
+        let head = client
+            .head(format!("{base}/{ticket}.mp3"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(!head.headers().contains_key("icy-metaint"));
+        assert!(!head.headers().contains_key("content-length"));
+
+        let resp = client
+            .get(format!("{base}/{ticket}.mp3?vsid=yandex123"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["cache-control"], "no-cache, no-store");
+        assert_eq!(resp.headers()["accept-ranges"], "none");
+        assert!(!resp.headers().contains_key("icy-metaint"));
+        assert!(!resp.headers().contains_key("icy-name"));
+        assert!(!resp.headers().contains_key("content-length"));
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(&body[..], b"12345678abcdefghXYZ");
+
+        let unknown = client
+            .get(format!("{base}/{}.mp3", "0".repeat(32)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        upstream_srv.await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn radio_relay_caps_ticket_and_stops_on_shutdown() {
+        // Бесконечный источник аудио.
+        let source = Router::new().route(
+            "/live",
+            get(|| async {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(1);
+                tokio::spawn(async move {
+                    while tx.send(Ok(Bytes::from_static(&[0u8; 1024]))).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                });
+                let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                ([(CONTENT_TYPE, "audio/aac")], Body::from_stream(stream))
+            }),
+        );
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_srv = tokio::spawn(async move {
+            let _ = axum::serve(upstream, source).await;
+        });
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut s = test_state().clone_app_state_for_test();
+        s.shutdown_rx = shutdown_rx;
+        let st = Arc::new(s);
+        let ticket = st
+            .radio_relay
+            .register_url(&format!("http://{upstream_addr}/live"), true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = radio_relay_routes().with_state(Arc::clone(&st));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/v1/radio/stream/{ticket}.mp3");
+
+        let mut live = Vec::new();
+        for _ in 0..4 {
+            let resp = client.get(&url).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            live.push(resp);
+        }
+        let rejected = client.get(&url).send().await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let head = client.head(&url).send().await.unwrap();
+        assert_eq!(head.headers()["content-type"], "audio/aac");
+
+        shutdown_tx.send(true).unwrap();
+        let drained = tokio::time::timeout(Duration::from_secs(5), async {
+            for resp in live {
+                resp.bytes().await.unwrap();
+            }
+        })
+        .await;
+        assert!(drained.is_ok(), "relay streams did not stop");
+        for _ in 0..50 {
+            if st.radio_relay.active_streams() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(st.radio_relay.active_streams(), 0);
+        server.abort();
+        upstream_srv.abort();
     }
 
     fn auth_headers(value: &str) -> HeaderMap {
@@ -1959,6 +2286,7 @@ impl AppState {
             cfg: config::CompanionConfig::from_toml("").unwrap(),
             store: Arc::new(store::Store::open_in_memory().unwrap()),
             radio_catalog: Arc::new(radio::RadioCatalogHandle::new_empty()),
+            radio_relay: Arc::new(radio::RadioRelay::new()),
             client: reqwest::Client::new(),
             #[cfg(feature = "telegram")]
             tg_bot: None,
@@ -1969,6 +2297,7 @@ impl AppState {
             ready: AtomicBool::new(true),
             scheduler_last_tick_secs: AtomicU64::new(0),
             mcp_token: "test-token".to_string(),
+            shutdown_rx: tokio::sync::watch::channel(false).1,
         }
     }
 }

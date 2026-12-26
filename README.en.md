@@ -66,6 +66,10 @@ The `Child` profile in `/v1/voice/{station}` and the MCP radio tools only sees s
 
 Every stream URL is probed before playback (1.2s per URL, 3s total at most). Address checks run after DNS resolution for server-side preflight and ICY requests. Hand-authored catalog entries without `rb-uuid` may use LAN and WireGuard, while `rb-uuid` entries (unless `allow-lan="true"` is set), Radio Browser, and external redirects are limited to public IPs.
 
+In the `[radio]` section, `relay` (default `true`) enables the built-in HTTP relay, and the optional `stream_base_url` sets the address the speaker uses to reach it. When `listen` is loopback or wildcard (`0.0.0.0`), `stream_base_url` must be set for the relay to activate. `GET/HEAD /v1/radio/stream/{ticket}` strips `icy-metaint` metadata for speaker GStreamer compatibility, while `radio_sessions.stream_url` keeps the upstream URL for `radio_now`.
+
+Russian infinitive voice forms («включить», «выключить», «показать») work alongside imperatives.
+
 ## Scope and tradeoffs
 
 - Hardware profiles are verified on `cucumber` (including the `aw21036` `sync:clock-0/1` latch workaround) and `plum`. Other Linux sysfs LED boards should work with a matching TOML profile, though I have not tested them.

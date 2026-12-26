@@ -42,6 +42,10 @@ telegram_bot_token_env = "TELEGRAM_BOT_TOKEN"
 [radio]
 dir = "/etc/station-companion/radio"
 search = true
+# Built-in ICY-free HTTP relay: avoids Icecast metadata negotiation failures in smart speaker GStreamer pipelines.
+relay = true
+# Speaker-reachable base URL. Auto-derived from `listen` when bound to a non-loopback, non-wildcard address.
+# stream_base_url = "http://198.51.100.10:18105"
 # country = "US"
 mirrors = [
   "https://de1.api.radio-browser.info",

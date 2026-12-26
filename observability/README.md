@@ -13,6 +13,8 @@ Both `station-hw` and `station-companion-mcp` expose uniform observability endpo
 - `process_uptime_seconds` (gauge)
 - `scheduler_last_tick_age_seconds` (gauge, `station-companion-mcp` only, detects reminder scheduler stalls)
 - `mcp_requests_total`, `mcp_responses_total`, `reminders_fired_total`, `metrics_scrapes_total`, `voice_requests_total`, `radio_plays_total` (counters, `station-companion-mcp`; `radio_plays_total` counts radio play responses issued)
+- `radio_relay_streams_total`, `radio_relay_errors_total` (counters, `station-companion-mcp`; they count relayed radio streams and relay errors, including upstream open failures, mid-stream failures, stalled clients, and 503 cap rejections)
+- `radio_relay_active_streams` (gauge, `station-companion-mcp`; relay streams open right now)
 
 ## Ready-to-Import Templates
 

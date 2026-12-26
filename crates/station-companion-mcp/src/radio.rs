@@ -8,15 +8,16 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::config::RadioConfig;
 
-const USER_AGENT: &str = "station-companion-mcp/0.4.0";
+const USER_AGENT: &str = concat!("station-companion-mcp/", env!("CARGO_PKG_VERSION"));
 const MAX_REDIRECTS: usize = 3;
 const PROBE_PER_URL: Duration = Duration::from_millis(1200);
 const PROBE_TOTAL: Duration = Duration::from_millis(3000);
@@ -25,6 +26,13 @@ const ICY_MAX_META: usize = 4080;
 const MIRROR_TIMEOUT: Duration = Duration::from_millis(1800);
 const SEARCH_BUDGET: Duration = Duration::from_millis(3800);
 const RELOAD_PERIOD: Duration = Duration::from_secs(20);
+const MAX_RELAY_TICKETS: usize = 128;
+const RELAY_TICKET_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_ACTIVE_RELAY_STREAMS: usize = 16;
+const MAX_STREAMS_PER_TICKET: usize = 4;
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_OPEN_DEADLINE: Duration = Duration::from_secs(12);
 const PLAYLIST_CONTENT_TYPES: [&str; 6] = [
     "audio/x-scpls",
     "audio/mpegurl",
@@ -812,16 +820,26 @@ pub async fn validate_and_resolve_url(
     Ok((url, addrs))
 }
 
+/// Scheme, host without the root dot, and effective port.
+fn url_origin(url: &reqwest::Url) -> Option<(String, String, u16)> {
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    Some((url.scheme().to_string(), host, url.port_or_known_default()?))
+}
+
+/// True only when scheme, host and effective port all match.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    let origin = |raw: &str| reqwest::Url::parse(raw).ok().and_then(|u| url_origin(&u));
+    origin(a).is_some_and(|left| origin(b) == Some(left))
+}
+
 async fn get_following_safe_redirects(
     raw: &str,
     trusted_local: bool,
     timeout: Duration,
     extra_header: Option<(&str, &str)>,
 ) -> Result<(String, reqwest::Response), String> {
-    let initial_host = reqwest::Url::parse(raw)
-        .map_err(|e| format!("invalid URL: {e}"))?
-        .host_str()
-        .map(str::to_string);
+    let initial = reqwest::Url::parse(raw).map_err(|e| format!("invalid URL: {e}"))?;
+    let initial_origin = url_origin(&initial);
 
     let mut current = raw.to_string();
     let mut trusted = trusted_local;
@@ -861,7 +879,7 @@ async fn get_following_safe_redirects(
         let next = url
             .join(location)
             .map_err(|e| format!("bad redirect: {e}"))?;
-        if next.host_str() != initial_host.as_deref() {
+        if url_origin(&next) != initial_origin {
             trusted = false;
         }
         current = next.to_string();
@@ -1033,6 +1051,410 @@ pub async fn fetch_icy_title(url: &str, trusted_local: bool) -> Option<String> {
         .flatten()
 }
 
+// ICY-free stream relay
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadioRelayTicket {
+    pub upstream_url: String,
+    pub trusted_local: bool,
+}
+
+struct RelayEntry {
+    upstream_url: String,
+    trusted_local: bool,
+    last_used: Instant,
+    active_count: usize,
+    content_type: Option<String>,
+}
+
+impl RelayEntry {
+    /// An entry with live listeners never expires.
+    fn expired(&self, now: Instant) -> bool {
+        self.active_count == 0 && now.saturating_duration_since(self.last_used) >= RELAY_TICKET_TTL
+    }
+}
+
+/// State shared between the registry and its stream guards.
+#[derive(Default)]
+struct RadioRelayInner {
+    entries: Mutex<HashMap<String, RelayEntry>>,
+    /// Changed only while `entries` is locked.
+    active_streams: AtomicUsize,
+}
+
+impl RadioRelayInner {
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, RelayEntry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Bounded registry of relay tickets plus the concurrent stream counter.
+#[derive(Default)]
+pub struct RadioRelay {
+    inner: Arc<RadioRelayInner>,
+}
+
+/// Holds one relay stream slot until dropped.
+pub struct RelayStreamGuard {
+    inner: Arc<RadioRelayInner>,
+    ticket: String,
+}
+
+impl Drop for RelayStreamGuard {
+    fn drop(&mut self) {
+        let mut entries = self.inner.entries();
+        if let Some(entry) = entries.get_mut(&self.ticket) {
+            entry.active_count = entry.active_count.saturating_sub(1);
+            // The TTL restarts when a listener leaves, so it can reconnect.
+            entry.last_used = Instant::now();
+        }
+        self.inner.active_streams.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn mint_ticket() -> String {
+    use std::io::Read as _;
+
+    let mut bytes = [0u8; 16];
+    let random = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+    if random.is_err() {
+        bytes = fallback_ticket_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Best effort only, for hosts without `/dev/urandom`.
+fn fallback_ticket_bytes() -> [u8; 16] {
+    use std::hash::{BuildHasher as _, RandomState};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut out = [0u8; 16];
+    for (i, half) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        half.copy_from_slice(&RandomState::new().hash_one((seq, nanos, i)).to_le_bytes());
+    }
+    out
+}
+
+/// Lowercases a ticket and drops the optional audio suffix.
+fn normalize_ticket(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let ticket = [".mp3", ".aac", ".ogg"]
+        .into_iter()
+        .find_map(|ext| lower.strip_suffix(ext))
+        .unwrap_or(&lower);
+    (ticket.len() == 32 && ticket.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| ticket.to_string())
+}
+
+fn live_entry<'a>(
+    entries: &'a mut HashMap<String, RelayEntry>,
+    ticket: &str,
+    now: Instant,
+) -> Option<&'a mut RelayEntry> {
+    if entries.get(ticket)?.expired(now) {
+        entries.remove(ticket);
+        return None;
+    }
+    entries.get_mut(ticket)
+}
+
+impl RadioRelay {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_url(&self, upstream_url: &str, trusted_local: bool) -> String {
+        let now = Instant::now();
+        let mut entries = self.inner.entries();
+        entries.retain(|_, e| !e.expired(now));
+        let same = entries
+            .iter_mut()
+            .find(|(_, e)| e.upstream_url == upstream_url && e.trusted_local == trusted_local);
+        if let Some((ticket, entry)) = same {
+            entry.last_used = now;
+            return ticket.clone();
+        }
+        if entries.len() >= MAX_RELAY_TICKETS {
+            // A ticket with listeners is never evicted.
+            let oldest = entries
+                .iter()
+                .filter(|(_, e)| e.active_count == 0)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(ticket, _)| ticket.clone());
+            if let Some(ticket) = oldest {
+                entries.remove(&ticket);
+            }
+        }
+        let mut ticket = mint_ticket();
+        while entries.contains_key(&ticket) {
+            ticket = mint_ticket();
+        }
+        let entry = RelayEntry {
+            upstream_url: upstream_url.to_string(),
+            trusted_local,
+            last_used: now,
+            active_count: 0,
+            content_type: None,
+        };
+        entries.insert(ticket.clone(), entry);
+        ticket
+    }
+
+    /// Speaker-facing URL: a relay link when `base_url` is set, else the upstream itself.
+    pub fn register_stream(
+        &self,
+        base_url: Option<&str>,
+        upstream_url: &str,
+        trusted_local: bool,
+    ) -> String {
+        let Some(base) = base_url else {
+            return upstream_url.to_string();
+        };
+        let base = base.trim_end_matches('/');
+        let ticket = self.register_url(upstream_url, trusted_local);
+        format!("{base}/v1/radio/stream/{ticket}.mp3")
+    }
+
+    pub fn lookup(&self, raw_ticket: &str) -> Option<RadioRelayTicket> {
+        let ticket = normalize_ticket(raw_ticket)?;
+        let now = Instant::now();
+        let mut entries = self.inner.entries();
+        let entry = live_entry(&mut entries, &ticket, now)?;
+        entry.last_used = now;
+        Some(RadioRelayTicket {
+            upstream_url: entry.upstream_url.clone(),
+            trusted_local: entry.trusted_local,
+        })
+    }
+
+    /// Takes a slot under both the global and the per-ticket caps.
+    pub fn try_acquire_stream(&self, raw_ticket: &str) -> Option<RelayStreamGuard> {
+        let ticket = normalize_ticket(raw_ticket)?;
+        let now = Instant::now();
+        let mut entries = self.inner.entries();
+        if self.inner.active_streams.load(Ordering::Acquire) >= MAX_ACTIVE_RELAY_STREAMS {
+            return None;
+        }
+        let entry = live_entry(&mut entries, &ticket, now)?;
+        if entry.active_count >= MAX_STREAMS_PER_TICKET {
+            return None;
+        }
+        entry.active_count += 1;
+        entry.last_used = now;
+        self.inner.active_streams.fetch_add(1, Ordering::AcqRel);
+        Some(RelayStreamGuard {
+            inner: Arc::clone(&self.inner),
+            ticket,
+        })
+    }
+
+    /// Remembers the upstream content type for later `HEAD` requests.
+    pub fn set_content_type(&self, raw_ticket: &str, content_type: &str) {
+        let Some(ticket) = normalize_ticket(raw_ticket) else {
+            return;
+        };
+        if let Some(entry) = self.inner.entries().get_mut(&ticket) {
+            entry.content_type = Some(content_type.to_string());
+        }
+    }
+
+    pub fn content_type(&self, raw_ticket: &str) -> String {
+        let stored = normalize_ticket(raw_ticket).and_then(|ticket| {
+            self.inner
+                .entries()
+                .get(&ticket)
+                .and_then(|e| e.content_type.clone())
+        });
+        stored.unwrap_or_else(|| "audio/mpeg".to_string())
+    }
+
+    pub fn active_streams(&self) -> usize {
+        self.inner.active_streams.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum IcyState {
+    Audio { remaining: usize },
+    MetaLen,
+    MetaBody { remaining: usize },
+}
+
+/// Cuts ICY metadata blocks out of a stream delivered in arbitrary chunks.
+pub struct IcyStripper {
+    metaint: usize,
+    state: IcyState,
+}
+
+impl IcyStripper {
+    pub fn new(metaint: usize) -> Self {
+        Self {
+            metaint,
+            state: IcyState::Audio { remaining: metaint },
+        }
+    }
+
+    pub fn push(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(input.len());
+        let mut rest = input;
+        while let Some((&first, tail)) = rest.split_first() {
+            match self.state {
+                IcyState::Audio { remaining } => {
+                    let (audio, after) = rest.split_at(remaining.min(rest.len()));
+                    out.extend_from_slice(audio);
+                    rest = after;
+                    self.state = match remaining - audio.len() {
+                        0 => IcyState::MetaLen,
+                        left => IcyState::Audio { remaining: left },
+                    };
+                }
+                IcyState::MetaLen => {
+                    rest = tail;
+                    self.state = match usize::from(first) * 16 {
+                        0 => IcyState::Audio {
+                            remaining: self.metaint,
+                        },
+                        len => IcyState::MetaBody { remaining: len },
+                    };
+                }
+                IcyState::MetaBody { remaining } => {
+                    let skipped = remaining.min(rest.len());
+                    rest = &rest[skipped..];
+                    self.state = match remaining - skipped {
+                        0 => IcyState::Audio {
+                            remaining: self.metaint,
+                        },
+                        left => IcyState::MetaBody { remaining: left },
+                    };
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug)]
+pub struct RelayUpstream {
+    pub content_type: String,
+    pub icy_metaint: Option<usize>,
+    pub response: reqwest::Response,
+}
+
+fn relay_content_type(raw: &str) -> Result<String, String> {
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let rejected = || Err("upstream returned non-audio content-type".to_string());
+    if PLAYLIST_CONTENT_TYPES.iter().any(|t| mime.starts_with(t)) {
+        return rejected();
+    }
+    match mime.as_str() {
+        "" | "application/octet-stream" => return Ok("audio/mpeg".to_string()),
+        "application/ogg" => return Ok("audio/ogg".to_string()),
+        _ => {}
+    }
+    let audio = mime.strip_prefix("audio/").is_some_and(|sub| {
+        !sub.is_empty()
+            && sub
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+    });
+    if audio {
+        Ok(mime)
+    } else {
+        rejected()
+    }
+}
+
+/// Opens a continuous upstream stream with the same SSRF rules as probing.
+pub async fn open_relay_upstream(raw: &str, trusted_local: bool) -> Result<RelayUpstream, String> {
+    // One budget for DNS, connect and headers across all redirect hops.
+    let open = open_relay_upstream_inner(raw, trusted_local);
+    tokio::time::timeout(RELAY_OPEN_DEADLINE, open)
+        .await
+        .map_err(|_| "upstream open timed out".to_string())?
+}
+
+async fn open_relay_upstream_inner(
+    raw: &str,
+    trusted_local: bool,
+) -> Result<RelayUpstream, String> {
+    let initial = reqwest::Url::parse(raw).map_err(|e| format!("invalid URL: {e}"))?;
+    let initial_origin = url_origin(&initial);
+    let mut current = raw.to_string();
+    let mut trusted = trusted_local;
+    for hop in 0..=MAX_REDIRECTS {
+        let (url, addrs) = validate_and_resolve_url(&current, trusted).await?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| "URL has no host".to_string())?;
+        // No total request timeout: live radio never ends on its own.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(RELAY_CONNECT_TIMEOUT)
+            .read_timeout(RELAY_READ_TIMEOUT)
+            .resolve_to_addrs(host, &addrs)
+            .build()
+            .map_err(|e| format!("HTTP client: {e}"))?;
+        let request = client
+            .get(url.clone())
+            .header(reqwest::header::USER_AGENT, USER_AGENT);
+        // Bounds the wait for response headers only, not the body.
+        let response = tokio::time::timeout(RELAY_READ_TIMEOUT, request.send())
+            .await
+            .map_err(|_| "upstream response timed out".to_string())?
+            .map_err(|e| format!("request failed: {}", e.without_url()))?;
+        let status = response.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECTS {
+                break;
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "redirect without Location".to_string())?;
+            let next = url
+                .join(location)
+                .map_err(|e| format!("bad redirect: {e}"))?;
+            if url_origin(&next) != initial_origin {
+                trusted = false;
+            }
+            current = next.to_string();
+            continue;
+        }
+        if !matches!(status.as_u16(), 200 | 206) {
+            return Err(format!("upstream HTTP {status}"));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let content_type = relay_content_type(content_type)?;
+        let icy_metaint = response
+            .headers()
+            .get("icy-metaint")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=65536).contains(n));
+        return Ok(RelayUpstream {
+            content_type,
+            icy_metaint,
+            response,
+        });
+    }
+    Err("too many redirects".to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Radio Browser search
 // ---------------------------------------------------------------------------
@@ -1099,7 +1521,7 @@ fn candidate_url_ok(raw: &str) -> bool {
     })
 }
 
-fn is_playlist_url(raw: &str) -> bool {
+pub fn is_playlist_url(raw: &str) -> bool {
     reqwest::Url::parse(raw).is_ok_and(|url| {
         let path = url.path().to_ascii_lowercase();
         [".pls", ".asx", ".m3u", ".m3u8", ".xspf"]
@@ -1379,6 +1801,153 @@ mod tests {
 
     fn ip(raw: &str) -> IpAddr {
         raw.parse().unwrap()
+    }
+
+    #[test]
+    fn icy_stripper_handles_arbitrary_chunk_boundaries() {
+        let audio: Vec<u8> = (0..40).collect();
+        let mut wire = Vec::new();
+        for (block, len) in audio.chunks(8).zip([0u8, 1, 2, 0, 1]) {
+            wire.extend_from_slice(block);
+            wire.push(len);
+            wire.extend(std::iter::repeat_n(b'M', usize::from(len) * 16));
+        }
+        wire.extend_from_slice(b"end");
+        let mut want = audio.clone();
+        want.extend_from_slice(b"end");
+        for size in [1, 2, 3, 5, 7, 8, 9, 13, 64] {
+            let mut stripper = IcyStripper::new(8);
+            let got: Vec<u8> = wire.chunks(size).flat_map(|c| stripper.push(c)).collect();
+            assert_eq!(got, want, "chunk size {size}");
+        }
+    }
+
+    #[test]
+    fn relay_ticket_dedup_lru_and_suffix_lookup() {
+        let relay = RadioRelay::new();
+        let url = "http://192.0.2.1/live";
+        let ticket = relay.register_url(url, false);
+        assert_eq!(ticket.len(), 32);
+        assert_eq!(relay.register_url(url, false), ticket);
+        assert_ne!(relay.register_url(url, true), ticket);
+        assert_eq!(relay.register_stream(None, url, false), url);
+        let upper = ticket.to_ascii_uppercase();
+        for raw in [
+            ticket.clone(),
+            format!("{ticket}.mp3"),
+            format!("{ticket}.aac"),
+            format!("{upper}.OGG"),
+        ] {
+            let found = relay.lookup(&raw).expect("known ticket");
+            assert_eq!(found.upstream_url, url);
+            assert!(!found.trusted_local);
+        }
+        for bad in [
+            String::new(),
+            "abc".to_string(),
+            "g".repeat(32),
+            format!("{ticket}0"),
+            format!("{ticket}.wav"),
+        ] {
+            assert!(relay.lookup(&bad).is_none(), "{bad}");
+        }
+
+        let relay = RadioRelay::new();
+        let add = |i: usize| relay.register_url(&format!("http://192.0.2.1/{i}"), false);
+        let tickets: Vec<String> = (0..MAX_RELAY_TICKETS).map(add).collect();
+        // A lookup refreshes the oldest entry, so the second one is evicted.
+        assert!(relay.lookup(&tickets[0]).is_some());
+        add(MAX_RELAY_TICKETS);
+        assert!(relay.lookup(&tickets[1]).is_none());
+        assert!(relay.lookup(&tickets[0]).is_some());
+    }
+
+    #[test]
+    fn relay_guard_enforces_caps_and_releases() {
+        let relay = RadioRelay::new();
+        let tickets: Vec<String> = (0..5)
+            .map(|i| relay.register_url(&format!("http://192.0.2.1/{i}"), false))
+            .collect();
+        let mut first: Vec<RelayStreamGuard> = (0..MAX_STREAMS_PER_TICKET)
+            .filter_map(|_| relay.try_acquire_stream(&tickets[0]))
+            .collect();
+        assert_eq!(first.len(), MAX_STREAMS_PER_TICKET);
+        assert!(relay.try_acquire_stream(&tickets[0]).is_none());
+        first.pop();
+        let again = relay.try_acquire_stream(&format!("{}.mp3", tickets[0]));
+        assert!(again.is_some());
+        // The global cap applies across tickets.
+        let mut others = Vec::new();
+        for ticket in &tickets[1..4] {
+            others.extend(
+                (0..MAX_STREAMS_PER_TICKET).filter_map(|_| relay.try_acquire_stream(ticket)),
+            );
+        }
+        assert_eq!(relay.active_streams(), MAX_ACTIVE_RELAY_STREAMS);
+        assert!(relay.try_acquire_stream(&tickets[4]).is_none());
+        drop((again, first, others));
+        assert_eq!(relay.active_streams(), 0);
+        assert!(relay.try_acquire_stream(&"0".repeat(32)).is_none());
+    }
+
+    #[test]
+    fn relay_never_evicts_or_expires_active_tickets() {
+        let relay = RadioRelay::new();
+        let add = |i: usize| relay.register_url(&format!("http://192.0.2.1/{i}"), false);
+        let tickets: Vec<String> = (0..MAX_RELAY_TICKETS).map(add).collect();
+        let guard = relay.try_acquire_stream(&tickets[0]).expect("slot");
+        // Refresh all others so that the active ticket is the oldest one.
+        for ticket in &tickets[1..] {
+            assert!(relay.lookup(ticket).is_some());
+        }
+        add(MAX_RELAY_TICKETS);
+        assert!(relay.lookup(&tickets[1]).is_none());
+        let later = Instant::now() + RELAY_TICKET_TTL;
+        assert!(!relay.inner.entries()[&tickets[0]].expired(later));
+        assert!(relay.inner.entries()[&tickets[2]].expired(later));
+        assert!(relay.lookup(&tickets[0]).is_some());
+        drop(guard);
+    }
+
+    #[test]
+    fn relay_content_type_is_strict() {
+        for (raw, want) in [
+            ("audio/aacp", "audio/aacp"),
+            ("Audio/MPEG; charset=utf-8", "audio/mpeg"),
+            ("application/ogg", "audio/ogg"),
+            ("application/octet-stream", "audio/mpeg"),
+            ("", "audio/mpeg"),
+        ] {
+            assert_eq!(relay_content_type(raw).as_deref(), Ok(want), "{raw}");
+        }
+        for raw in [
+            "text/plain",
+            "text/html",
+            "application/json",
+            "image/png",
+            "video/mp4",
+            "audio/x-scpls",
+            "audio/",
+        ] {
+            assert!(relay_content_type(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn same_origin_checks_scheme_host_and_port() {
+        assert!(same_origin(
+            "http://example.com/a",
+            "http://EXAMPLE.com.:80/b"
+        ));
+        assert!(!same_origin(
+            "http://example.com/a",
+            "https://example.com/a"
+        ));
+        assert!(!same_origin(
+            "http://example.com:8000/a",
+            "http://example.com:8001/a"
+        ));
+        assert!(!same_origin("not a url", "not a url"));
     }
 
     #[test]

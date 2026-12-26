@@ -5,6 +5,7 @@
 //! а также env-имя из `telegram_bot_token_env` и `bearer_token_env` у фидов).
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -111,6 +112,11 @@ pub struct RadioConfig {
     pub search: bool,
     pub country: Option<String>,
     pub mirrors: Vec<String>,
+    /// Proxy streams through the companion and cut out ICY metadata.
+    #[serde(default = "default_true")]
+    pub relay: bool,
+    /// Speaker-facing base URL of the relay; derived from `listen` when unset.
+    pub stream_base_url: Option<String>,
 }
 
 impl Default for RadioConfig {
@@ -120,8 +126,32 @@ impl Default for RadioConfig {
             search: true,
             country: None,
             mirrors: default_radio_mirrors(),
+            relay: true,
+            stream_base_url: None,
         }
     }
+}
+
+/// Checks a relay base URL and returns it without trailing slashes.
+pub fn validate_stream_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("radio.stream_base_url must be a non-empty URL without spaces".to_string());
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|e| format!("radio.stream_base_url: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+        return Err("radio.stream_base_url must be an http(s) URL with a host".to_string());
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "radio.stream_base_url must not contain credentials, query or fragment".to_string(),
+        );
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -197,7 +227,31 @@ impl CompanionConfig {
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let raw =
             std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        Self::from_toml(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+        let cfg = Self::from_toml(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+        cfg.validate()
+            .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        Ok(cfg)
+    }
+
+    /// Semantic checks that serde cannot express.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(raw) = self.radio.stream_base_url.as_deref() {
+            validate_stream_base_url(raw)?;
+        }
+        Ok(())
+    }
+
+    /// Base URL handed to speakers for relayed streams; `None` keeps upstream URLs.
+    pub fn effective_radio_stream_base_url(&self) -> Option<String> {
+        if !self.radio.relay {
+            return None;
+        }
+        if let Some(raw) = self.radio.stream_base_url.as_deref() {
+            return validate_stream_base_url(raw).ok();
+        }
+        let addr = self.listen.parse::<SocketAddr>().ok()?;
+        let ip = addr.ip();
+        (!ip.is_loopback() && !ip.is_unspecified()).then(|| format!("http://{addr}"))
     }
 
     /// Токен Telegram-бота берётся только из env, указанного в конфиге.
@@ -327,6 +381,48 @@ fn collect_station_targets(map: &BTreeMap<String, String>, single: Option<&str>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_relay_base_url_resolution() {
+        let parse = |raw: &str| CompanionConfig::from_toml(raw).unwrap();
+        let defaults = parse("");
+        assert!(defaults.radio.relay);
+        assert!(defaults.radio.stream_base_url.is_none());
+
+        for (listen, want) in [
+            ("127.0.0.1:18105", None),
+            ("0.0.0.0:18105", None),
+            ("198.51.100.10:18105", Some("http://198.51.100.10:18105")),
+            ("[2001:db8::10]:18105", Some("http://[2001:db8::10]:18105")),
+        ] {
+            let cfg = parse(&format!("listen = \"{listen}\"\n"));
+            assert_eq!(cfg.effective_radio_stream_base_url().as_deref(), want);
+        }
+
+        let off =
+            parse("[radio]\nrelay = false\nstream_base_url = \"http://198.51.100.20:18105\"\n");
+        assert_eq!(off.effective_radio_stream_base_url(), None);
+
+        let mut cfg = parse("[radio]\nstream_base_url = \"http://198.51.100.20:18105/\"\n");
+        assert!(cfg.validate().is_ok());
+        assert_eq!(
+            cfg.effective_radio_stream_base_url().as_deref(),
+            Some("http://198.51.100.20:18105")
+        );
+
+        let with_creds = format!("http://{}:{}@198.51.100.20", "u", "p");
+        for bad in [
+            "  ",
+            "ftp://198.51.100.20",
+            with_creds.as_str(),
+            "http://198.51.100.20/?a=1",
+            "http://198.51.100.20/#a",
+        ] {
+            cfg.radio.stream_base_url = Some(bad.to_string());
+            assert!(cfg.validate().is_err(), "{bad}");
+            assert_eq!(cfg.effective_radio_stream_base_url(), None, "{bad}");
+        }
+    }
 
     #[test]
     fn example_config_parses() {
