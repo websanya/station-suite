@@ -2,6 +2,10 @@
 
 [Русский](README.md) | [Project page](https://websanya.github.io/station-suite/)
 
+[![CI](https://github.com/websanya/station-suite/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/websanya/station-suite/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/websanya/station-suite)](https://github.com/websanya/station-suite/releases/latest)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-green)](#license)
+
 A Rust hardware daemon and MCP companion server for rooted Linux smart speakers. Hardware control stays on the speaker in a small static binary, while feeds, weather, reminders, radio, and an optional Telegram pager and remote run on a home server or VPS over Streamable HTTP MCP, with a separate fast HTTP route for voice.
 
 Tested daily on rooted Yandex Station Midi (`cucumber`) and Station Lite 2 (`plum`). This project is not affiliated with or endorsed by Yandex (trademarks belong to their owners). It assumes you already have root shell access. There are no rooting guides, firmware dumps, vendor configs, or extracted sounds in this repo.
@@ -101,6 +105,10 @@ gh attestation verify station-hw-aarch64-unknown-linux-musl --repo websanya/stat
 - [tonearm](https://websanya.github.io/tonearm/): headless Apple Music daemon in Rust (HTTP/MP3, REST/SSE, MCP, fast voice webhook for `quasar-bridge`)
 - [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/): passive Rust MTProto Telegram-to-RSS 2.0 bridge with SOCKS5
 - [All projects by websanya](https://websanya.github.io/)
+
+---
+
+Support on [Boosty](https://boosty.to/websanya) helps me test station-suite on more speaker models.
 
 ## License
 
