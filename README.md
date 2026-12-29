@@ -2,6 +2,10 @@
 
 [English](README.en.md) | [Страница проекта](https://websanya.github.io/station-suite/ru/)
 
+[![CI](https://github.com/websanya/station-suite/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/websanya/station-suite/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/websanya/station-suite)](https://github.com/websanya/station-suite/releases/latest)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-green)](#лицензия)
+
 Набор демонов и библиотек на Rust для рутованных умных колонок на Linux. Проект разделяет управление железом на самой колонке и тяжелый серверный контур (новости, погода, напоминания, радио, опциональный Telegram-пейджер и пульт) по Streamable HTTP MCP, с отдельным быстрым HTTP-маршрутом для голоса.
 
 Проверено в живой эксплуатации на рутованных Яндекс Станции Миди (`cucumber`) и Станции Лайт 2 (`plum`). Проект не связан с Яндексом и не поддерживается им (торговые марки принадлежат их правообладателям). Предполагается, что root-доступ на устройстве у вас уже есть. Инструкций по рутованию, прошивок, системных звуков и извлеченных с колонки файлов в репозитории нет и не будет.
@@ -101,6 +105,10 @@ gh attestation verify station-hw-aarch64-unknown-linux-musl --repo websanya/stat
 - [tonearm](https://websanya.github.io/tonearm/ru/): headless-демон Apple Music на Rust (HTTP/MP3, REST/SSE, MCP, быстрый voice-webhook для `quasar-bridge`)
 - [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/ru/): пассивный Rust MTProto-мост из закрытых Telegram-каналов в RSS 2.0 с SOCKS5
 - [Все проекты websanya](https://websanya.github.io/ru/)
+
+---
+
+На [Boosty](https://boosty.to/websanya) можно поддержать тестирование на других моделях колонок.
 
 ## Лицензия
 
