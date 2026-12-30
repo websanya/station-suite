@@ -770,9 +770,21 @@ async fn post_all(
         if let Some(b) = body {
             rq = rq.json(b);
         }
-        if let Err(e) = rq.send().await.and_then(|r| r.error_for_status()) {
-            result = Err(e.without_url().to_string());
-        }
+        let reply = match rq.send().await {
+            Ok(r)
+                if body.and_then(|b| b.get("type")).and_then(Value::as_str)
+                    == Some("nightlight") =>
+            {
+                let status = r.status();
+                super::confirm_nightlight(status, &r.text().await.unwrap_or_default())
+            }
+            Ok(r) => r
+                .error_for_status()
+                .map(|_| ())
+                .map_err(|e| e.without_url().to_string()),
+            Err(e) => Err(e.without_url().to_string()),
+        };
+        result = result.and(reply);
     }
     result
 }
@@ -812,10 +824,29 @@ async fn run_hw(
         en = "Showing the weather on the clock.";
     }
     for body in &bodies {
-        if post_all(client, cfg, targets, "/v1/command", Some(body))
-            .await
-            .is_err()
-        {
+        if let Err(reason) = post_all(client, cfg, targets, "/v1/command", Some(body)).await {
+            if targets.len() == 1
+                && matches!(cmd, VoiceCommand::NightlightOn { .. })
+                && reason == super::NIGHTLIGHT_PENDING
+            {
+                return say(
+                    lang,
+                    active,
+                    super::NIGHTLIGHT_PENDING,
+                    "Waiting for the ring to be free to turn on the nightlight.",
+                );
+            }
+            if matches!(
+                cmd,
+                VoiceCommand::NightlightOn { .. } | VoiceCommand::NightlightOff
+            ) {
+                return say(
+                    lang,
+                    active,
+                    super::NIGHTLIGHT_UNCONFIRMED,
+                    "The speaker did not confirm the nightlight change.",
+                );
+            }
             return say(
                 lang,
                 active,
@@ -1144,6 +1175,45 @@ mod tests {
 
     fn check(text: &str, want: C) {
         assert_eq!(classify_voice_command(text), Some(want), "{text}");
+    }
+
+    #[tokio::test]
+    async fn rejected_nightlight_never_announces_success() {
+        let app = Router::new().route(
+            "/v1/command",
+            axum::routing::post(|| async { r#"{"ok":false}"# }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cfg = CompanionConfig::from_toml("").unwrap();
+        let client = reqwest::Client::new();
+        for cmd in [C::NightlightOn { duration_secs: 120 }, C::NightlightOff] {
+            let response = run_hw(
+                &client,
+                &cfg,
+                std::slice::from_ref(&base),
+                &cmd,
+                Lang::Ru,
+                false,
+            )
+            .await;
+            assert_eq!(response.speech, super::super::NIGHTLIGHT_UNCONFIRMED);
+        }
+        let cmd = DeviceCommand::Nightlight {
+            enable: true,
+            duration_secs: 120,
+        };
+        assert!(super::super::send_device_command(
+            &client,
+            None,
+            &base,
+            &cmd,
+            Duration::from_secs(2)
+        )
+        .await
+        .is_err());
+        server.abort();
     }
 
     struct Fixture {

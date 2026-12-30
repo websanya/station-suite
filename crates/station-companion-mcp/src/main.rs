@@ -3,6 +3,7 @@
 
 mod config;
 mod news;
+mod news_policy;
 mod radio;
 mod store;
 #[cfg(feature = "telegram")]
@@ -194,7 +195,10 @@ fn normalize_alias(caller_station: Option<&str>) -> Option<String> {
 fn resolve_caller_profile(st: &AppState, caller_station: Option<&str>) -> StationProfile {
     let default = st.cfg.default_station_profile;
     match normalize_alias(caller_station) {
-        Some(a) => st.store.get_station_profile(&a, default).unwrap_or(default),
+        Some(a) => st
+            .store
+            .get_station_profile(&a, default)
+            .unwrap_or(StationProfile::Child),
         None => default,
     }
 }
@@ -230,7 +234,7 @@ fn tools_list(
     };
     let mut list = json!({"tools": [
         tool("news_digest", "Сводка новостей из фидов companion-контура",
-             json!({"type": "object", "properties": {"rubric": {"type": "string"}}})),
+             json!({"type": "object", "x-station-news": news_policy::Policy::load().revision(is_child), "properties": {"rubric": {"type": "string"}}})),
         tool("reminder_create", "Создать многоступенчатое напоминание",
              json!({"type": "object", "properties": {
                  "title": {"type": "string"},
@@ -413,8 +417,65 @@ async fn radio_now(
     })
 }
 
-/// Отправляет DeviceCommand на одну станцию station-hw и возвращает текст
-/// тела ответа. На не-2xx статусе возвращает Err со статусом и телом.
+const NIGHTLIGHT_UNCONFIRMED: &str = "Колонка не подтвердила переключение ночника.";
+
+const NIGHTLIGHT_PENDING: &str = "Жду, пока освободится кольцо, чтобы включить ночник.";
+
+fn confirm_nightlight(status: reqwest::StatusCode, body: &str) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    struct Ack {
+        ok: bool,
+        #[serde(default)]
+        pending: bool,
+    }
+
+    if status.is_success() && body.trim_start().starts_with('{') {
+        match serde_json::from_str::<Ack>(body) {
+            Ok(Ack {
+                ok: true,
+                pending: false,
+            }) => return Ok(()),
+            Ok(Ack {
+                ok: false,
+                pending: true,
+            }) => return Err(NIGHTLIGHT_PENDING.to_owned()),
+            _ => {}
+        }
+    }
+    Err(NIGHTLIGHT_UNCONFIRMED.to_owned())
+}
+
+#[test]
+fn nightlight_requires_positive_ack() {
+    use reqwest::StatusCode;
+    for body in [
+        "",
+        "broken",
+        "null",
+        "true",
+        "{}",
+        r#"{"ok":"true"}"#,
+        r#"{"ok":1}"#,
+        r#"{"ok":false,"ok":true}"#,
+        r#"{"ok":true,"pending":true}"#,
+        "[true,false]",
+        r#"{"ok":false}"#,
+    ] {
+        assert_eq!(
+            confirm_nightlight(StatusCode::OK, body).unwrap_err(),
+            NIGHTLIGHT_UNCONFIRMED
+        );
+    }
+    assert_eq!(
+        confirm_nightlight(StatusCode::OK, r#"{"ok":false,"pending":true}"#).unwrap_err(),
+        NIGHTLIGHT_PENDING
+    );
+    let yes = r#"{"ok":true}"#;
+    assert!(confirm_nightlight(StatusCode::BAD_REQUEST, yes).is_err());
+    assert!(confirm_nightlight(StatusCode::OK, yes).is_ok());
+}
+
+/// Ночник требует явного подтверждения от station-hw.
 async fn send_device_command(
     client: &reqwest::Client,
     token: Option<&str>,
@@ -433,6 +494,9 @@ async fn send_device_command(
     let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
+    if matches!(cmd, DeviceCommand::Nightlight { .. }) {
+        confirm_nightlight(status, &body)?;
+    }
     if status.is_success() {
         Ok(body)
     } else {
@@ -454,9 +518,27 @@ async fn dispatch(
     match name {
         "news_digest" => {
             let rubric = args.get("rubric").and_then(Value::as_str);
+            let policy = news_policy::Policy::load();
+            let revision = policy.revision(is_child);
+            let requested = args.get("_station_scope");
+            if requested.is_some_and(|s| s.as_str() != Some(&revision)) {
+                return Err("news policy changed".into());
+            }
             let items =
-                news::fetch_digest_for_profile(&st.client, &st.cfg, rubric, !is_child).await;
-            let mut out = news::format_digest_for_llm(&items);
+                news::fetch_digest_with_policy(&st.client, &st.cfg, rubric, !is_child, &policy)
+                    .await;
+            let child_now = resolve_caller_profile(st, caller_station) == StationProfile::Child;
+            if child_now != is_child || policy != news_policy::Policy::load() {
+                return Err("news policy changed".into());
+            }
+            let mut out = String::new();
+            if requested.is_some() {
+                out.push_str(&format!(
+                    "station-news {revision}
+"
+                ));
+            }
+            out.push_str(&news::format_digest_for_llm(&items));
             out.push_str(&format!("(items: {})\n", items.len()));
             Ok(out)
         }
@@ -1226,6 +1308,21 @@ async fn fire_due_reminders(st: &Arc<AppState>) -> Result<(), String> {
         .to_string();
     let due = st.store.due_reminders(&now).map_err(|e| e.to_string())?;
     for r in due {
+        let now = jiff::Timestamp::now()
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        if !st
+            .store
+            .claim_delivery(&r, &now)
+            .map_err(|e| e.to_string())?
+        {
+            continue;
+        }
+        let current = || {
+            st.store
+                .delivery_current(&r, &now)
+                .map_err(|e| e.to_string())
+        };
         let quiet = quiet_now(&st.cfg);
         let mut delivered = quiet;
         if !quiet {
@@ -1241,6 +1338,9 @@ async fn fire_due_reminders(st: &Arc<AppState>) -> Result<(), String> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    if !current()? {
+                        continue;
+                    }
                     let speak = DeviceCommand::Speak(SpeakRequest {
                         text: None,
                         audio_url: Some(chime.to_string()),
@@ -1253,16 +1353,25 @@ async fn fire_due_reminders(st: &Arc<AppState>) -> Result<(), String> {
         }
         #[cfg(feature = "telegram")]
         if let Some(bot) = st.tg_bot.as_ref() {
+            if !current()? {
+                continue;
+            }
             let pushed: bool = telegram::push_due_reminder(bot, &st.cfg, &r).await;
             delivered |= pushed;
         }
         // Fix #6: без доставки напоминание остается scheduled до следующего тика.
         if delivered {
-            st.store
-                .mark_reminder_fired_at(r.id, &now)
-                .map_err(|e| e.to_string())?;
-            st.metrics.increment_counter("reminders_fired_total", 1);
+            if st
+                .store
+                .finish_delivery(&r, &now)
+                .map_err(|e| e.to_string())?
+            {
+                st.metrics.increment_counter("reminders_fired_total", 1);
+            }
         } else {
+            st.store
+                .release_delivery(&r, &now)
+                .map_err(|e| e.to_string())?;
             tracing::warn!(reminder = r.id, "reminder not delivered; left scheduled");
         }
     }

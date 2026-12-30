@@ -321,11 +321,51 @@ impl Store {
             .map_err(Into::into)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn mark_reminder_fired(&self, id: i64) -> Result<()> {
         self.mark_reminder_fired_at(id, &now_utc())
     }
 
+    // While scheduled, fired_at_utc is a short delivery lease. No extra
+    // status or schema migration is required for a downgrade.
+    pub fn claim_delivery(&self, r: &Reminder, stamp: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE reminders SET fired_at_utc=?2
+             WHERE id=?1 AND status='scheduled' AND remind_at_utc=?3 AND remind_at_utc<=?2
+             AND (fired_at_utc IS NULL OR fired_at_utc<=strftime('%Y-%m-%dT%H:%M:%SZ',?2,'-2 minutes'))",
+            params![r.id, stamp, r.remind_at_utc],
+        )? == 1)
+    }
+
+    pub fn delivery_current(&self, r: &Reminder, stamp: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM reminders WHERE id=?1 AND status='scheduled'
+             AND fired_at_utc=?2 AND remind_at_utc=?3)",
+            params![r.id, stamp, r.remind_at_utc],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn release_delivery(&self, r: &Reminder, stamp: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE reminders SET fired_at_utc=NULL
+             WHERE id=?1 AND status='scheduled' AND fired_at_utc=?2 AND remind_at_utc=?3",
+            params![r.id, stamp, r.remind_at_utc],
+        )?;
+        Ok(())
+    }
+
+    // A concurrent snooze or acknowledgement wins over a late delivery receipt.
+    pub fn finish_delivery(&self, reminder: &Reminder, now: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE reminders SET status = 'fired', fired_at_utc = ?2
+             WHERE id = ?1 AND status = 'scheduled' AND fired_at_utc = ?2 AND remind_at_utc = ?3",
+            params![reminder.id, now, reminder.remind_at_utc],
+        )?;
+        Ok(changed == 1)
+    }
+
+    #[cfg(test)]
     /// Помечает напоминание fired и фиксирует момент срабатывания в UTC.
     pub fn mark_reminder_fired_at(&self, id: i64, fired_at_utc: &str) -> Result<()> {
         self.conn().execute(
@@ -668,6 +708,26 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn late_delivery_does_not_override_a_snooze() {
+        let s = super::Store::open_in_memory().unwrap();
+        let id = s
+            .add_reminder_stages("test", "2030-01-01T10:00:00Z", &[0])
+            .unwrap()[0];
+        let r = s.due_reminders("2030-01-01T10:00:00Z").unwrap().remove(0);
+        let first = "2030-01-01T10:00:00Z";
+        let retry = "2030-01-01T10:02:01Z";
+        assert!(s.claim_delivery(&r, first).unwrap());
+        assert!(!s.claim_delivery(&r, first).unwrap());
+        assert!(s.delivery_current(&r, first).unwrap());
+        assert!(s.claim_delivery(&r, retry).unwrap());
+        assert!(!s.delivery_current(&r, first).unwrap());
+        assert!(!s.finish_delivery(&r, first).unwrap());
+        s.snooze_reminder(id, "2030-01-01T10:10:00Z").unwrap();
+        assert!(!s.delivery_current(&r, retry).unwrap());
+        assert!(!s.finish_delivery(&r, retry).unwrap());
+        assert!(!s.finish_delivery(&r, "2030-01-01T10:00:00Z").unwrap());
+    }
     use super::*;
 
     #[test]

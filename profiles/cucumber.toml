@@ -14,7 +14,8 @@ ring_fb = "/dev/fb0"
 logo_fb = "/dev/fb1"
 
 # --- LED sysfs name prefixes ---
-ring_led_prefix = "cucumber:white:ring-"
+# Green and blue channels use the same zero-based ring index.
+ring_led_prefix = "cucumber:red:ring"
 logo_led_prefix = "cucumber:white:logo-"
 clock_led_prefix = "cucumber:white:clock-"
 

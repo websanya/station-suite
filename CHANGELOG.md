@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.9.0] - 2026-12-30
+
+Changes since 0.4.1 (#14, closes #11, closes #12).
+
+### Для пользователей
+- Если во время показа погоды на часах запускается штатный таймер или анимация, экран сразу переходит к ним.
+- После перезапуска `station-hw` гасит на кольце только свои кадры и не трогает чужие анимации.
+- Запущенный вами рассвет начинается только на свободном кольце и не заменяет активный будильник.
+- Днем кольцо может коротко подсвечиваться на 2 с, напоминая о непрочитанном. Отключается через `STATION_HINT=0`.
+- Голосовые ответы на русском и английском о ночнике различают подтвержденное выполнение, ожидание и отсутствие подтверждения.
+- Одновременные тики планировщика не должны приводить к повторному срабатыванию напоминания.
+- Источники новостей можно настраивать отдельным файлом политики.
+- Свободное место на колонке видно в `/status.json` и `/metrics`. Для раскатки добавлен набор скриптов с репетицией отката.
+
+### Added
+- `station-hw` `/status.json` reports `build`, `panel_ring: "guarded-v1"`, `nightlight_ack: "rgb-v1"`, and `nightlight_state` (`"on"`, `"off"`, `"other"`, or `"unknown"`).
+- Ring ownership record in volatile `/run/station-ring` (`0700` directory, `uid=0`, `0600` file). It keeps both previous and candidate colors during transitions, so a restart clears only frames owned by `station-hw`.
+- Ring frame verification for `cucumber` (24 BGR LEDs `ring0..ring23`, exact channel and frame match) and `plum` (3 one-based BGR LEDs `ring1..ring3`, calibrated white balance with whole-percent normalization, verified on 150 hardware samples). On `plum` this covers arbitrary palette colors, sunrise steps, and the nightlight without detaching `[led_ring_fb]`.
+- Unread hint socket `/run/station-hints/unread.sock` (`0700` directory) that accepts only `unread` and `clear` datagrams with no message text. The ring lights once for `2s` (`pulse: false`, not pulsing) between `08:00` and `22:00` local time while audio, ring, clock, and logo are idle, and only when `STATION_CLOCK_UTC_OFFSET_MINUTES` is configured. Enabled by default on verified rings, disabled with `STATION_HINT=0`.
+- Storage telemetry in `station-hw`: a `storage` object in `/status.json` and `station_hw_storage_*` gauges in `/metrics` for the `executable` and `staging` roles.
+- `STATION_NEWS_POLICY` JSON file in `station-companion-mcp` that maps a source name to `enabled` and `adult` flags. The policy revision is published as `x-station-news` in `tools_list`.
+- Local WAV notification helper `hw/notify.sh` that lowers `Master Playback Volume` while playback is running and restores it only if the volume was not changed manually.
+- Sanitized rollout kit in `deploy/rollout/`: `deploy.sh`, `host.cucumber.example.sh`, `host.plum.example.sh`, `space_plan.py` with `test_space_plan.py`, and the 7-scenario containerized rollback harness `rehearse-rollback.sh`.
+
+### Changed
+- The clock weather display (`hw/weather.rs`, `--check-clock`) compares live digits and colon state against local time. The UTC offset comes from `STATION_CLOCK_UTC_OFFSET_MINUTES`, read at runtime with a compile-time fallback.
+- A user-triggered `sunrise` starts only on a free ring and never replaces an active alarm.
+- `confirm_nightlight` accepts `{"ok": true}` from `station-hw`, where `pending: true` is optional (`#[serde(default)]`). Russian and English voice replies distinguish `pending: true` from an unconfirmed response.
+- When `STATION_NEWS_POLICY` is set, a missing or corrupt file fails closed. The policy and caller profile are checked again before `news_digest` returns.
+
+### Fixed
+- The clock weather display yields immediately to native timers and animations, and restores only its own frame.
+- A `station-hw` restart no longer risks blanking a foreign ring animation.
+- Reminder delivery is claimed atomically in SQLite (`claim_delivery`, `delivery_current`), so concurrent ticks do not fire the same reminder twice.
+- A SQLite error in `resolve_caller_profile` now falls back to `StationProfile::Child` instead of `default`.
+
 ## [0.4.1] - 2026-12-26
 
 ### Для пользователей

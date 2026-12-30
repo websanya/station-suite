@@ -8,7 +8,9 @@
 
 A Rust hardware daemon and MCP companion server for rooted Linux smart speakers. Hardware control stays on the speaker in a small static binary, while feeds, weather, reminders, radio, and an optional Telegram pager and remote run on a home server or VPS over Streamable HTTP MCP, with a separate fast HTTP route for voice.
 
-Tested daily on rooted Yandex Station Midi (`cucumber`) and Station Lite 2 (`plum`). This project is not affiliated with or endorsed by Yandex (trademarks belong to their owners). It assumes you already have root shell access. There are no rooting guides, firmware dumps, vendor configs, or extracted sounds in this repo.
+Tested daily on rooted Yandex Station Midi (`cucumber`) and Station Lite 2 (`plum`). This project is not affiliated with or endorsed by Yandex (trademarks belong to their owners).
+
+It assumes you already have root shell access. There are no rooting guides, firmware dumps, vendor configs, or extracted sounds in this repo.
 
 ## Workspace layout
 
@@ -21,7 +23,11 @@ The workspace has four crates:
 
 ## What it does
 
-During daytime hours the clock cycles through 20 seconds of stock time, 5 seconds of outdoor temperature, and (when the gap is at least 2°C) 5 seconds of feels-like temperature with a blinking degree LED. When European AQI crosses your threshold, a 5-second `A 55` frame joins the cycle. Before drawing, `station-hw` snapshots the live LED brightness and checks two consecutive ticks for stability; if stock firmware takes over the display (volume, timer, animation), restore is skipped. Inside the configured quiet window (such as `23:00-07:00`), the display stays on the stock clock.
+During daytime hours the clock cycles through 20 seconds of stock time, 5 seconds of outdoor temperature, and (when the gap is at least 2°C) 5 seconds of feels-like temperature with a blinking degree LED. When European AQI crosses your threshold, a 5-second `A 55` frame joins the cycle.
+
+Before drawing, `station-hw` snapshots the live LED brightness and segments and compares the clock digits and colon with local time. It yields the display to a native timer or animation immediately and restores only its own frame. The `--check-clock` flag covers this check.
+
+`STATION_CLOCK_UTC_OFFSET_MINUTES` sets the local time offset. It is read at runtime, with a compile-time fallback. Inside the configured quiet window (such as `23:00-07:00`), the display stays on the stock clock.
 
 The companion server exposes 12 MCP tools (10 in the `Child` profile):
 
@@ -30,23 +36,50 @@ The companion server exposes 12 MCP tools (10 in the `Child` profile):
 - `radio_search` checks the local catalog first, then Radio Browser (filtering non-public IPs), returns `stream_id` in the `companion:radio:<id>` form, and wraps metadata in per-call nonce markers.
 - `radio_list` lists catalog stations (the `group` argument is optional).
 - `radio_now` reports the last started station (`updated_at`) and, with `icy: true`, looks up the ICY track title (capped at 200 chars and wrapped in per-call nonce markers).
-- `weather_details` and `morning_briefing` pull temperature, wind, pressure in mmHg, 12-hour precipitation probability, and European AQI from Open-Meteo.
+- `weather_details` and `morning_briefing` pull temperature, wind, pressure in mmHg, 12-hour precipitation probability, and European AQI from Open-Meteo. The briefing combines weather, upcoming reminders, and fresh headlines.
 - `station_control` forwards hardware commands to `station-hw` (for multi-speaker setups define `[station_hw_urls]`, point each speaker at `/mcp/<alias>`, and optionally pass `station` or `"all"`; reminder and pager LED pulses broadcast best-effort to every configured speaker).
 - `pager_inbox` and `pager_send` provide an optional two-way Telegram pager behind a strict `chat_id` allowlist and a dedicated SOCKS5 proxy. It sits behind the default `telegram` Cargo feature and only polls when `TELEGRAM_BOT_TOKEN` is set.
 
 Beyond the MCP tools:
 
-- `Adult` and `Child` profiles are stored in SQLite.
+- `Adult` and `Child` profiles are stored in SQLite. If SQLite returns an error while resolving the caller profile, `Child` applies.
 - The fast voice routes `/v1/voice` and `/v1/voice/{station}` take Russian and English requests separately from MCP. The second one targets a specific speaker by alias.
 - The `FeedKind::MtprotoRss` source type reads [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/) feeds with Bearer authentication and cleans up news items for voice playback.
 - Fired reminders are held in the `fired` state, and the acknowledge gesture on `station-hw` is synchronized with the server.
+- Reminder delivery is claimed atomically in SQLite, so concurrent ticks do not fire the same reminder twice.
 - A Telegram remote built on `teloxide` 0.17.0 and `tg-raw` v0.4.0 offers colored inline buttons to acknowledge a reminder (ack), postpone it (snooze), and switch the profile (profile).
+
+### News policy
+
+The `STATION_NEWS_POLICY` variable points to a JSON file that maps a source name to `{"enabled": bool, "adult": bool}`. If the variable is set and the file is missing or corrupt, the policy fails closed.
+
+The policy revision is published as `x-station-news` in `tools_list`. Before returning `news_digest`, the server checks the policy and caller profile again.
+
+## Ring and nightlight
+
+`station-hw` records which ring frames it owns. The record lives in `/run/station-ring` (`0700` directory, `uid=0`, `0600` file) and does not survive a reboot. During a frame transition it holds both the previous and the new colors, so after a restart the daemon clears only its own frames and leaves foreign animations alone.
+
+On `cucumber`, the channels and frames of the 24 BGR LEDs `ring0..ring23` are matched exactly. `plum` has three one-based BGR LEDs `ring1..ring3`, and its matcher accounts for hardware white balance and whole-percent normalization. It was verified on 150 hardware samples and handles arbitrary palette colors, sunrise steps, and the nightlight without detaching `[led_ring_fb]`.
+
+A user-triggered sunrise starts only on a free ring and never replaces an active alarm.
+
+`/status.json` includes `build`, `panel_ring: "guarded-v1"`, `nightlight_ack: "rgb-v1"`, and `nightlight_state` (`"on"`, `"off"`, `"other"`, `"unknown"`). The server treats `{"ok": true}` as confirmation, with an optional `pending: true` field (`#[serde(default)]`). Russian and English voice replies distinguish a pending result (`pending: true`) from an unconfirmed one.
+
+The `hw/notify.sh` helper handles local WAV notifications. While playback is running, it lowers `Master Playback Volume` temporarily and restores the previous level only if the volume was not changed manually.
+
+## Unread hint
+
+`station-hw` accepts only `unread` and `clear` datagrams on `/run/station-hints/unread.sock` (`0700` directory). No message text goes through the socket.
+
+Between 08:00 and 22:00 local time, the ring lights once for 2 seconds (`pulse: false`, no pulsing) when audio is not playing and the ring, clock, and logo are idle. The hint needs `STATION_CLOCK_UTC_OFFSET_MINUTES` to be set and is enabled by default on verified rings. Set `STATION_HINT=0` to disable it.
 
 ## Radio
 
 The catalog is configured in the `[radio]` section (`dir`, `search`, `country`, `mirrors`). The optional `default_language` setting (`en` or `ru`) picks the default language. M3U and M3U8 files are read from `dir`, and changes are picked up within about 20 seconds.
 
-The loader handles UTF-8 BOM, CRLF, quoted commas in `#EXTINF`, multilingual aliases, `tvg-name`, group aliases, and built-in bilingual genre synonyms. A repeated `tvg-id` adds a fallback URL. On a duplicate alias the first file wins (with a warning). HLS playlists are rejected. An example with public stations lives in `config/radio/public-radio.example.m3u8`.
+The loader handles UTF-8 BOM, CRLF, quoted commas in `#EXTINF`, multilingual aliases, `tvg-name`, group aliases, and built-in bilingual genre synonyms.
+
+A repeated `tvg-id` adds a fallback URL. On a duplicate alias the first file wins (with a warning). HLS playlists are rejected. An example with public stations lives in `config/radio/public-radio.example.m3u8`.
 
 ```bash
 station-companion-mcp --config companion.toml --radio-check
@@ -66,7 +99,7 @@ Short "play <X>" and «включи <X>» count as radio only when the phrase co
 
 Stations in the local catalog take priority over the built-in assistant FM radio by design.
 
-The `Child` profile in `/v1/voice/{station}` and the MCP radio tools only sees stations marked `child-safe="true"`. Merging a repeated `tvg-id` fails closed for both `child-safe` and `allow-lan`. The flag is off by default, Radio Browser is disabled for children, and a SQLite error falls back to `Child`.
+The `Child` profile in `/v1/voice/{station}` and the MCP radio tools only sees stations marked `child-safe="true"`. Merging a repeated `tvg-id` fails closed for both `child-safe` and `allow-lan`. The `child-safe` flag is off by default, Radio Browser is disabled for children, and a SQLite error falls back to `Child`.
 
 Every stream URL is probed before playback (1.2s per URL, 3s total at most). Address checks run after DNS resolution for server-side preflight and ICY requests. Hand-authored catalog entries without `rb-uuid` may use LAN and WireGuard, while `rb-uuid` entries (unless `allow-lan="true"` is set), Radio Browser, and external redirects are limited to public IPs.
 
@@ -91,6 +124,23 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
 ```
 
 Copy `config/companion.example.toml` to `/etc/station-companion/companion.toml`, pass secrets via `EnvironmentFile` or systemd `LoadCredential=`, and install the units from `deploy/`. See `observability/README.md` for metrics and health endpoints.
+
+## Rollout to a speaker
+
+`deploy/rollout/` holds a reusable, sanitized rollout kit:
+
+- `deploy.sh` with an explicit `PATH`, a 180s watchdog, `bootguard`, `retire_candidate`, health and probe polling with up to 15 tries, and a parameterized `ctlhash`
+- `host.cucumber.example.sh` and `host.plum.example.sh` with example host settings (the `plum` one includes a `PREPARED` ALSA check and handling of the rotated `maind.log.1`)
+- `space_plan.py` with a `--spotter-name` option, plus `test_space_plan.py`
+- `rehearse-rollback.sh`, a containerized rollback rehearsal with 7 scenarios
+
+Free space for the executable and staging directory is reported in `storage` in `/status.json` and in the `station_hw_storage_*` metrics.
+
+### Upgrading from 0.4.x
+
+If you already run 0.4.x, adjust the profiles before rolling out: set `ring_leds = 3` and `ring_led_prefix = "plum:red:ring"` in `profiles/plum.toml`, and `ring_led_prefix = "cucumber:red:ring"` in `profiles/cucumber.toml`.
+
+`deploy/rollout/` updates `station-hw` together with the external `quasar-bridge` and assumes its `control.sh` starts before `S99zstation-hw` at boot (`S96` before `S99`).
 
 ## Verifying releases
 

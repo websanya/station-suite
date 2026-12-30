@@ -91,6 +91,24 @@ impl ResourceArbiter {
         true
     }
 
+    /// Keep the previous effect and its original deadline on I/O failure.
+    pub fn apply_ring(
+        &mut self,
+        req: LedRequest,
+        now: Instant,
+        paint: impl FnOnce() -> bool,
+    ) -> bool {
+        let previous = self.ring.clone();
+        if !self.acquire_ring(req, now) {
+            return false;
+        }
+        if paint() {
+            return true;
+        }
+        self.ring = previous;
+        false
+    }
+
     /// Try to take the **logo** slot (fix #7). Logo effects live in their own
     /// slot and therefore NEVER preempt (or get preempted by) ring effects.
     /// Same preemption rules as [`Self::acquire_ring`].
@@ -170,11 +188,21 @@ impl ResourceArbiter {
         cleared
     }
 
+    /// The caller holds the lock and has checked the ramp generation.
+    /// Drop only the ring, without clearing an alarm on another display.
+    pub fn end_sunrise(&mut self) {
+        if self
+            .active_ring()
+            .is_some_and(|r| r.priority == Priority::Alarm)
+        {
+            self.ring = None;
+        }
+    }
+
     pub fn active_ring(&self) -> Option<&LedRequest> {
         self.ring.as_ref().map(|s| &s.req)
     }
 
-    #[cfg(test)]
     pub fn active_logo(&self) -> Option<&LedRequest> {
         self.logo.as_ref().map(|s| &s.req)
     }
@@ -321,6 +349,20 @@ mod tests {
         // higher priority preempts
         assert!(a.acquire_ring(led(Priority::Emergency, 0), now));
         assert_eq!(a.active_priority(), Priority::Emergency.as_u16());
+    }
+
+    #[test]
+    fn failed_write_preserves_previous_deadline_and_preemption() {
+        let mut a = ResourceArbiter::new();
+        let now = Instant::now();
+        assert!(!a.apply_ring(led(Priority::Nightlight, 10), now, || false));
+        assert!(a.active_ring().is_none());
+        assert!(a.apply_ring(led(Priority::Nightlight, 2), now, || true));
+        assert!(!a.apply_ring(led(Priority::Clock, 10), now, || panic!("preempted")));
+        assert!(!a.apply_ring(led(Priority::Alarm, 10), now, || false));
+        assert_eq!(a.active_ring().unwrap().priority, Priority::Nightlight);
+        assert!(a.tick(now + Duration::from_secs(2)));
+        assert!(a.active_ring().is_none());
     }
 
     #[test]

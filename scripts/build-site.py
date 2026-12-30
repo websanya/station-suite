@@ -15,8 +15,9 @@ SITE = ROOT / "site"
 CHANGELOG = ROOT / "CHANGELOG.md"
 
 REPO = "station-suite"
-VERSION = "0.4.1"
-RELEASE_DATE = "2026-12-26"
+VERSION = "0.9.0"
+PUBLISHED_DATE = "2026-12-17"
+RELEASE_DATE = "2026-12-30"
 ORIGIN = "https://websanya.github.io"
 BASE_URL = f"{ORIGIN}/{REPO}/"
 RU_URL = f"{ORIGIN}/{REPO}/ru/"
@@ -289,7 +290,7 @@ def build_json_ld(lang: str) -> str:
                 "mainEntity": {"@id": f"{BASE_URL}#software"},
                 "primaryImageOfPage": {"@type": "ImageObject", "url": c["og_image"]},
                 "relatedLink": [RELATED_RU if is_ru else RELATED_EN, "https://websanya.ru/"],
-                "datePublished": RELEASE_DATE,
+                "datePublished": PUBLISHED_DATE,
                 "dateModified": RELEASE_DATE,
             },
             {
@@ -321,7 +322,7 @@ def build_json_ld(lang: str) -> str:
                 "operatingSystem": "Linux (aarch64-musl, x86_64)",
                 "applicationCategory": "UtilitiesApplication",
                 "softwareVersion": VERSION,
-                "datePublished": RELEASE_DATE,
+                "datePublished": PUBLISHED_DATE,
                 "dateModified": RELEASE_DATE,
                 "license": "https://opensource.org/licenses/MIT",
                 "downloadUrl": f"{GH_URL}/releases",
