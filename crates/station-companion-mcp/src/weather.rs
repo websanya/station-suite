@@ -392,7 +392,12 @@ pub async fn sync_weather_once(client: &reqwest::Client, cfg: &CompanionConfig) 
 }
 
 pub async fn run_weather_loop(client: reqwest::Client, cfg: CompanionConfig) {
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    let initial = if std::env::var("STATION_WEATHER_DELAY_START").as_deref() == Ok("1") {
+        WEATHER_POLL_SECS
+    } else {
+        5
+    };
+    tokio::time::sleep(Duration::from_secs(initial)).await;
     loop {
         sync_weather_once(&client, &cfg).await;
         tokio::time::sleep(Duration::from_secs(WEATHER_POLL_SECS)).await;

@@ -432,9 +432,20 @@ pub async fn fetch_digest_for_profile(
     rubric_filter: Option<&str>,
     include_adult: bool,
 ) -> Vec<NewsItem> {
+    let policy = crate::news_policy::Policy::load();
+    fetch_digest_with_policy(client, cfg, rubric_filter, include_adult, &policy).await
+}
+
+pub(crate) async fn fetch_digest_with_policy(
+    client: &reqwest::Client,
+    cfg: &CompanionConfig,
+    rubric_filter: Option<&str>,
+    include_adult: bool,
+    policy: &crate::news_policy::Policy,
+) -> Vec<NewsItem> {
     let mut all: Vec<NewsItem> = Vec::new();
     for feed in &cfg.feeds {
-        if !include_adult && feed.adult {
+        if !policy.allows(&feed.name, feed.adult, include_adult) {
             continue;
         }
         if let Some(f) = rubric_filter {
@@ -519,6 +530,9 @@ pub async fn fetch_digest_for_profile(
             Ok(resp) => warn!(feed = %feed.name, status = %resp.status(), "feed http error"),
             Err(e) => warn!(feed = %feed.name, "feed fetch error: {}", e.without_url()),
         }
+    }
+    if *policy != crate::news_policy::Policy::load() {
+        return Vec::new();
     }
     // Голосовая очистка и дедупликация в блокирующем пуле.
     match tokio::task::spawn_blocking(move || deduplicate_items(clean_items_for_voice(all))).await {

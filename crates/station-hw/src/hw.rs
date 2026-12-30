@@ -11,6 +11,9 @@
 //!
 //! License: MIT OR Apache-2.0.
 
+pub(crate) mod ring;
+pub(crate) mod weather;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -102,11 +105,11 @@ fn brightest_channel(rgb: Rgb) -> u8 {
 
 /// Write a solid color across the ring: framebuffer first (when the profile
 /// says the model has a ring fb and it is writable), else per-LED sysfs.
-pub fn write_ring_rgb(profile: &DeviceProfile, color: Rgb) {
+pub fn write_ring_rgb(profile: &DeviceProfile, color: Rgb) -> bool {
     if profile.capabilities.has_ring_fb {
         if let Some(fb) = &profile.ring_fb {
             match write_fb_frame(fb, profile.ring_leds, color) {
-                Ok(true) => return,
+                Ok(true) => return true,
                 Ok(false) => tracing::debug!(fb = %fb, "ring fb missing, falling back to sysfs"),
                 Err(e) => {
                     tracing::debug!(error = %e, "ring fb write failed, falling back to sysfs")
@@ -116,11 +119,14 @@ pub fn write_ring_rgb(profile: &DeviceProfile, color: Rgb) {
     }
     // Fix #9: decimal brightness (max of r,g,b), not hex.
     let value = brightest_channel(color).to_string();
-    for idx in 0..profile.ring_leds {
-        if let Some(name) = profile.led_sysfs_name(LedTarget::Ring, idx) {
-            write_sysfs_led(&name, &value);
-        }
-    }
+    profile.ring_leds != 0
+        && (0..profile.ring_leds).all(|idx| {
+            profile
+                .led_sysfs_name(LedTarget::Ring, idx)
+                .is_some_and(|name| {
+                    fs::write(format!("/sys/class/leds/{name}/brightness"), &value).is_ok()
+                })
+        })
 }
 
 /// Restore the ring LEDs to their default kernel trigger (`ledfb-ring`),
@@ -339,6 +345,7 @@ pub fn snapshot_clock(profile: &DeviceProfile) -> Option<ClockSnapshot> {
 /// `p3=255, q3=0` can only be a glitch: when the max parsed colon
 /// brightness is `> 0`, every colon entry is healed to that value and
 /// `max_brightness` is raised to at least it.
+#[cfg(test)]
 pub fn normalize_clock_snapshot_colons(
     names: &ClockLedNames,
     snap: &ClockSnapshot,
@@ -385,23 +392,6 @@ pub fn clock_colons_balanced(names: &ClockLedNames, snap: &ClockSnapshot) -> boo
     true
 }
 
-/// Restore a previously captured clock snapshot: torn colon reads are
-/// healed first, then all LEDs are written inside ONE sync transaction so
-/// the kernel commits `chip->br_buf` atomically instead of spawning 31
-/// racing kworkers across the SMP cores.
-pub fn restore_clock_snapshot(profile: &DeviceProfile, snap: &ClockSnapshot) {
-    if !profile.capabilities.has_clock {
-        return;
-    }
-    let names = clock_led_names(profile);
-    let snap = normalize_clock_snapshot_colons(&names, snap);
-    with_clock_sync(profile, names.has_sync_latch, || {
-        for (name, val) in &snap.leds {
-            write_sysfs_led(name, val);
-        }
-    });
-}
-
 /// Render `text` on the 4-digit seven-segment clock at a specific
 /// brightness, inside ONE sync transaction (see [`with_clock_sync`]).
 pub fn render_clock_temp_at_brightness(
@@ -430,21 +420,6 @@ pub fn render_clock_temp_at_brightness(
     });
 }
 
-/// Toggle only the degree symbol LED (0 = off, >0 = brightness) for
-/// blinking feels-like indication without redrawing digit segments, inside
-/// ONE sync transaction (see [`with_clock_sync`]).
-pub fn set_clock_degree(profile: &DeviceProfile, brightness: u8) {
-    if !profile.capabilities.has_clock {
-        return;
-    }
-    let names = clock_led_names(profile);
-    with_clock_sync(profile, names.has_sync_latch, || {
-        let val = brightness.to_string();
-        write_sysfs_led(&names.degree, &val);
-    });
-}
-
-/// Render `text` on the 4-digit seven-segment clock at its current brightness.
 pub fn render_clock_temp(profile: &DeviceProfile, text: &str, show_degree: bool) {
     let brightness = snapshot_clock(profile)
         .map(|s| s.max_brightness)
@@ -667,11 +642,12 @@ fn canonical_sound_file(s: &str) -> Option<PathBuf> {
 ///   fixed pipeline `gst-launch-1.0 playbin uri=<url>` (argv, no shell);
 /// * local files that canonicalize strictly inside `/data/sounds/` →
 ///   `aplay -- <file>` (the `--` end-of-options separator blocks argument
-///   injection even for odd file names).
+///   injection even for odd file names). Midi WAV announcements use a fixed
+///   mixer wrapper with the same argument boundary.
 ///
 /// Spawn failures become `Err(String)`; the child is reaped by a tiny
 /// background thread so no zombie is ever left behind (fix #5).
-pub fn play_chime_or_audio(audio_url_or_path: &str) -> Result<(), String> {
+pub fn play_chime_or_audio(audio_url_or_path: &str, midi: bool) -> Result<(), String> {
     let s = audio_url_or_path.trim();
     if s.is_empty() {
         return Err("empty audio url/path".into());
@@ -684,10 +660,24 @@ pub fn play_chime_or_audio(audio_url_or_path: &str) -> Result<(), String> {
         c.args(["playbin", &format!("uri={s}")]);
         c
     } else if let Some(file) = canonical_sound_file(s) {
-        let mut c = Command::new("aplay");
-        c.arg("--");
-        c.arg(file);
-        c
+        if !file.is_file() {
+            return Err("not a sound file".into());
+        }
+        if midi
+            && file
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        {
+            // Fixed script only. The validated filename is a separate argument.
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", include_str!("hw/notify.sh"), "notify"])
+                .arg(file);
+            c
+        } else {
+            let mut c = Command::new("aplay");
+            c.arg("--").arg(file);
+            c
+        }
     } else {
         return Err(
             "audio target must be an http(s):// url or a file inside /data/sounds/".to_string(),
@@ -818,7 +808,7 @@ mod tests {
 
     #[test]
     fn play_empty_audio_is_error() {
-        assert!(play_chime_or_audio("   ").is_err());
+        assert!(play_chime_or_audio("   ", false).is_err());
     }
 
     #[test]

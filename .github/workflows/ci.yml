@@ -89,8 +89,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run shellcheck
-        run: shellcheck -s sh deploy/S99zstation-hw
+      - name: Run shellcheck and rollout sizing tests
+        run: |
+          shellcheck -s sh deploy/S99zstation-hw deploy/rollout/deploy.sh deploy/rollout/host.cucumber.example.sh deploy/rollout/host.plum.example.sh crates/station-hw/src/hw/notify.sh
+          shellcheck deploy/rollout/rehearse-rollback.sh
+          python3 -B -m unittest discover -s deploy/rollout -p 'test_*.py'
 
   site-check:
     name: Verify GitHub Pages site

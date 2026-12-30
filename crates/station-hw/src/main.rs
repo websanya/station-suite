@@ -11,7 +11,14 @@
 //! deadline; headers are capped at 8 KiB and bodies at 16 KiB.
 
 mod arbiter;
+#[cfg(unix)]
+mod hint;
 mod hw;
+mod storage;
+const BUILD_VERSION: &str = match option_env!("STATION_HW_BUILD") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -26,9 +33,11 @@ use station_protocol::{DeviceCommand, DeviceProfile, LedRequest, LedTarget, Prio
 use station_telemetry::{init_logging, MetricsRegistry, TelemetryConfig};
 
 use arbiter::ResourceArbiter;
+use hw::ring::Paint;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:18120";
 const NIGHTLIGHT_SECS: u64 = 120;
+const NIGHTLIGHT_COLOR: Rgb = Rgb::new(255, 147, 41);
 /// Below this ambient lux (LTR-308) the room counts as dark.
 const DARK_LUX: u32 = 12;
 /// AW96105 diff value that counts as "hand near" (hysteresis upper edge).
@@ -321,6 +330,8 @@ fn parse_weather_frames(text: &str, show_degree: bool) -> Vec<WeatherFrame> {
 struct AppState {
     profile: Arc<DeviceProfile>,
     arbiter: Mutex<ResourceArbiter>,
+    // Always lock the arbiter before the ring.
+    ring: Mutex<hw::ring::Ring>,
     proximity: Mutex<ProximityDetector>,
     metrics: Arc<MetricsRegistry>,
     started_at: Instant,
@@ -356,9 +367,19 @@ fn snapshot(state: &Arc<AppState>, full: bool) -> String {
                 a.active_clock().map(|c| c.priority.as_u16()).unwrap_or(0),
             )
         };
+        v["build"] = json!(BUILD_VERSION);
+        v["storage"] = storage::Storage::read().json();
         v["light_lux"] = json!(hw::read_light_lux(&state.profile));
         v["audio_playing"] = json!(hw::is_audio_playing());
         v["active_ring_priority"] = json!(rp);
+        if hw::ring::verified_ring(&state.profile) {
+            if lk(&state.ring).guarded() {
+                v["panel_ring"] = json!("guarded-v1");
+            }
+            v["nightlight_ack"] = json!("rgb-v1");
+            v["nightlight_state"] =
+                json!(hw::ring::nightlight_state(&state.profile, NIGHTLIGHT_COLOR));
+        }
         v["active_clock_priority"] = json!(cp);
         v["location"] = match hw::read_device_location() {
             Some((lat, lon)) => json!({ "lat": lat, "lon": lon }),
@@ -378,19 +399,89 @@ fn err_body(msg: &str) -> Vec<u8> {
 // Effects
 // ---------------------------------------------------------------------------
 
-fn trigger_nightlight(state: &Arc<AppState>, secs: u64) -> bool {
+fn trigger_nightlight(state: &Arc<AppState>, secs: u64) -> Paint {
     let req = LedRequest {
         target: LedTarget::Ring,
-        color: Rgb::new(255, 147, 41), // warm amber
+        color: NIGHTLIGHT_COLOR,
         priority: Priority::Nightlight,
         ttl_secs: secs,
         pulse: false,
     };
-    let ok = lk(&state.arbiter).acquire_ring(req.clone(), Instant::now());
-    if ok {
-        hw::write_ring_rgb(&state.profile, req.color);
+    set_ring(state, req)
+}
+
+fn set_ring(state: &AppState, req: LedRequest) -> Paint {
+    let color = req.color;
+    let defer = req.priority == Priority::Nightlight && !req.pulse;
+    let mut result = Paint::Failed;
+    lk(&state.arbiter).apply_ring(req, Instant::now(), || {
+        result = lk(&state.ring).paint(&state.profile, color, defer);
+        if result != Paint::Failed {
+            // Invalidate a running sunrise even when another Alarm owns the slot.
+            state.sunrise_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        result != Paint::Failed
+    });
+    result
+}
+
+fn ring_reply(outcome: Paint) -> serde_json::Value {
+    match outcome {
+        Paint::Applied => json!({"ok":true}),
+        Paint::Pending => json!({"ok":false,"pending":true}),
+        Paint::Failed => json!({"ok":false}),
     }
-    ok
+}
+
+fn sunrise_color(step: u32) -> Rgb {
+    let f = step as f32 / 24.0;
+    Rgb::new((255.0 * f) as u8, (150.0 * f * f) as u8, (40.0 * f) as u8)
+}
+
+fn accept_first_frame(result: Paint, cleanup: impl FnOnce()) -> bool {
+    if result == Paint::Applied {
+        return true;
+    }
+    cleanup();
+    false
+}
+
+fn start_sunrise(
+    a: &mut ResourceArbiter,
+    secs: u64,
+    now: Instant,
+    paint: impl FnOnce() -> bool,
+) -> bool {
+    a.active_ring().is_none()
+        && a.apply_ring(
+            LedRequest {
+                target: LedTarget::Ring,
+                color: sunrise_color(24),
+                priority: Priority::Alarm,
+                ttl_secs: secs,
+                pulse: false,
+            },
+            now,
+            paint,
+        )
+}
+
+#[test]
+fn sunrise_cannot_replace_alarm() {
+    let mut a = ResourceArbiter::new();
+    let now = Instant::now();
+    let mut dirty = true;
+    assert!(!start_sunrise(&mut a, 60, now, || accept_first_frame(
+        Paint::Pending,
+        || dirty = false
+    )));
+    assert!(!dirty);
+    assert!(a.active_ring().is_none());
+    assert!(!start_sunrise(&mut a, 60, now, || false));
+    assert!(start_sunrise(&mut a, 60, now, || true));
+    assert!(!start_sunrise(&mut a, 60, now, || panic!(
+        "wrote over active alarm"
+    )));
 }
 
 /// Spawn a detached warm-amber sunrise ramp on the ring (fix #6).
@@ -403,63 +494,102 @@ fn trigger_nightlight(state: &Arc<AppState>, secs: u64) -> bool {
 fn spawn_sunrise(state: &Arc<AppState>, duration_secs: u64) -> bool {
     let secs = duration_secs.clamp(1, SUNRISE_MAX_SECS);
 
-    // Take the ring slot at Alarm priority; fail when a stronger effect
-    // already owns it (standard arbiter preemption rules).
-    {
+    // A user-triggered sunrise may start only on a free ring. Check both the
+    // slot and the physical frame under the same lock as the first write.
+    let start = Instant::now();
+    let gen = {
         let mut a = lk(&state.arbiter);
-        let req = LedRequest {
-            target: LedTarget::Ring,
-            color: Rgb::new(255, 150, 40),
-            priority: Priority::Alarm,
-            ttl_secs: secs,
-            pulse: false,
-        };
-        if !a.acquire_ring(req, Instant::now()) {
+        let mut ring = lk(&state.ring);
+        if ring.pending_release() || (hw::ring::verified_ring(&state.profile) && !ring.guarded()) {
             return false;
         }
-    }
-
-    let gen = state.sunrise_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if !start_sunrise(&mut a, secs, start, || {
+            let result = ring.paint(&state.profile, sunrise_color(1), true);
+            // Pending may follow a write whose readback was unstable.
+            accept_first_frame(result, || {
+                if ring.pending_release() {
+                    ring.release(&state.profile);
+                }
+            })
+        }) {
+            return false;
+        }
+        state.sunrise_gen.fetch_add(1, Ordering::SeqCst) + 1
+    };
     let profile = Arc::clone(&state.profile);
     let st = Arc::clone(state);
 
     thread::spawn(move || {
         let steps = 24u32;
         let step_ms = (secs * 1000 / u64::from(steps)).max(20);
-        for i in 1..=steps {
-            // Per-step ownership check: newest generation AND ring still ours.
-            let still_ours = {
-                let a = lk(&st.arbiter);
-                st.sunrise_gen.load(Ordering::SeqCst) == gen
-                    && a.active_ring()
-                        .is_some_and(|r| r.priority == Priority::Alarm)
-            };
-            if !still_ours {
-                break;
+        for i in 2..=steps {
+            let next = start + Duration::from_millis(step_ms * u64::from(i - 1));
+            while let Some(left) = next.checked_duration_since(Instant::now()) {
+                if st.sunrise_gen.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                thread::sleep(left.min(Duration::from_secs(1)));
             }
-            let f = i as f32 / steps as f32;
-            hw::write_ring_rgb(
-                &profile,
-                Rgb::new((255.0 * f) as u8, (150.0 * f * f) as u8, (40.0 * f) as u8),
-            );
-            thread::sleep(Duration::from_millis(step_ms));
-        }
-        // Restore defaults only if we still own the ring.
-        let a = lk(&st.arbiter);
-        if st.sunrise_gen.load(Ordering::SeqCst) == gen
-            && a.active_ring()
-                .is_some_and(|r| r.priority == Priority::Alarm)
-        {
-            drop(a);
-            hw::restore_ring_default(&profile);
+            let mut a = lk(&st.arbiter);
+            if st.sunrise_gen.load(Ordering::SeqCst) != gen
+                || !a
+                    .active_ring()
+                    .is_some_and(|r| r.priority == Priority::Alarm)
+            {
+                return;
+            }
+            let mut ring = lk(&st.ring);
+            // Skip a busy frame and retry at the next step. The regular
+            // ticker releases the last frame at the slot deadline.
+            if ring.paint(&profile, sunrise_color(i), true) == Paint::Failed {
+                a.end_sunrise();
+                ring.release(&profile);
+                return;
+            }
         }
     });
     true
 }
 
-fn restore_leds(state: &Arc<AppState>) {
-    hw::restore_ring_default(&state.profile);
-    hw::restore_logo_default(&state.profile);
+/// Serialize changes of ownership, expiry and I/O. A clock or logo timeout
+/// must never reset a live ring. A failed off is retried on the next tick.
+fn update_effects(state: &AppState, clear: Option<Priority>) -> bool {
+    let mut a = lk(&state.arbiter);
+    let had_ring = a.active_ring().is_some();
+    let had_logo = a.active_logo().is_some();
+    let had_clock = a.active_clock().is_some();
+    let changed = match clear {
+        Some(prio) => a.clear_priority(prio),
+        None => a.tick(Instant::now()),
+    };
+    let mut released = true;
+    let mut ring = lk(&state.ring);
+    if a.active_ring().is_none() {
+        if had_ring {
+            state.sunrise_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        ring.retry_recovery(&state.profile, NIGHTLIGHT_COLOR);
+    }
+    match a.active_ring() {
+        None if had_ring || ring.pending_release() => {
+            released = ring.release(&state.profile);
+        }
+        Some(r) if clear.is_none() && r.priority == Priority::Nightlight && !r.pulse => {
+            ring.resume(&state.profile, r.color);
+        }
+        _ => {}
+    }
+    if released && clear == Some(Priority::Nightlight) {
+        released = hw::ring::verified_off(&state.profile, NIGHTLIGHT_COLOR);
+    }
+    drop(ring);
+    if had_logo && a.active_logo().is_none() {
+        hw::restore_logo_default(&state.profile);
+    }
+    if had_clock && a.active_clock().is_none() {
+        blank_clock(state);
+    }
+    released && (changed || clear == Some(Priority::Nightlight))
 }
 
 /// True while a clock effect owns the clock slot.
@@ -468,20 +598,13 @@ fn clock_active(state: &Arc<AppState>) -> bool {
 }
 
 /// Blank the 7-seg display (fix #12).
-fn blank_clock(state: &Arc<AppState>) {
+fn blank_clock(state: &AppState) {
     hw::render_clock_temp(&state.profile, "", false);
 }
 
 fn ack_alerts(state: &Arc<AppState>) {
-    let had_clock = clock_active(state);
-    let mut a = lk(&state.arbiter);
     for prio in [Priority::Reminder, Priority::Alarm, Priority::Pager] {
-        a.clear_priority(prio);
-    }
-    drop(a);
-    restore_leds(state);
-    if had_clock && !clock_active(state) {
-        blank_clock(state);
+        update_effects(state, Some(prio));
     }
 }
 
@@ -531,17 +654,17 @@ fn dispatch_command(state: &Arc<AppState>, body: &[u8]) -> String {
         DeviceCommand::Led(req) => {
             // Fix #7 (HIGH): Logo effects go through their own arbiter slot
             // and their own hw writer — they never touch (or preempt) the ring.
-            let ok = match req.target {
-                LedTarget::Ring => lk(&state.arbiter).acquire_ring(req.clone(), now),
-                LedTarget::Logo => lk(&state.arbiter).acquire_logo(req.clone(), now),
-            };
-            if ok {
-                match req.target {
-                    LedTarget::Ring => hw::write_ring_rgb(&state.profile, req.color),
-                    LedTarget::Logo => hw::write_logo_rgb(&state.profile, req.color),
+            match req.target {
+                LedTarget::Ring => ring_reply(set_ring(state, req)),
+                LedTarget::Logo => {
+                    let mut a = lk(&state.arbiter);
+                    let ok = a.acquire_logo(req.clone(), now);
+                    if ok {
+                        hw::write_logo_rgb(&state.profile, req.color);
+                    }
+                    json!({ "ok": ok })
                 }
             }
-            json!({ "ok": ok })
         }
         DeviceCommand::Clock(req) => {
             // Consistent lock order everywhere: ambient_weather -> arbiter.
@@ -582,17 +705,9 @@ fn dispatch_command(state: &Arc<AppState>, body: &[u8]) -> String {
                 } else {
                     duration_secs
                 };
-                json!({ "ok": trigger_nightlight(state, secs) })
+                ring_reply(trigger_nightlight(state, secs))
             } else {
-                let had_clock = clock_active(state);
-                let cleared = lk(&state.arbiter).clear_priority(Priority::Nightlight);
-                if cleared {
-                    restore_leds(state);
-                    if had_clock && !clock_active(state) {
-                        blank_clock(state);
-                    }
-                }
-                json!({ "ok": cleared })
+                json!({ "ok": update_effects(state, Some(Priority::Nightlight)) })
             }
         }
         DeviceCommand::Sunrise { duration_secs } => {
@@ -603,22 +718,14 @@ fn dispatch_command(state: &Arc<AppState>, body: &[u8]) -> String {
             Err(e) => json!({ "ok": false, "error": e }),
         },
         DeviceCommand::ClearPriority(priority) => {
-            let had_clock = clock_active(state);
-            let cleared = lk(&state.arbiter).clear_priority(priority);
-            if cleared {
-                restore_leds(state);
-                if had_clock && !clock_active(state) {
-                    blank_clock(state);
-                }
-            }
-            json!({ "ok": cleared })
+            json!({ "ok": update_effects(state, Some(priority)) })
         }
         DeviceCommand::Speak(req) => {
             // Fix #2 consumer: the raw text is never passed through to maind;
             // hw::play_chime_or_audio enforces the http(s)/local-file rules.
             let target = req.audio_url.as_deref().or(req.text.as_deref());
             match target {
-                Some(t) => match hw::play_chime_or_audio(t) {
+                Some(t) => match hw::play_chime_or_audio(t, state.profile.model == "cucumber") {
                     Ok(()) => json!({ "ok": true }),
                     Err(e) => json!({ "ok": false, "error": e }),
                 },
@@ -717,7 +824,8 @@ fn route(state: &Arc<AppState>, req: &ParsedRequest) -> (&'static str, &'static 
             (
                 "200 OK",
                 "text/plain; version=0.0.4",
-                state.metrics.render_prometheus().into_bytes(),
+                (state.metrics.render_prometheus() + &storage::Storage::read().metrics())
+                    .into_bytes(),
             )
         }
         ("POST", "/v1/command") => {
@@ -855,6 +963,10 @@ fn handle_conn(state: Arc<AppState>, mut stream: TcpStream) -> std::io::Result<(
 
 fn serve(state: Arc<AppState>, addr: SocketAddr) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
+    {
+        let _guard = lk(&state.arbiter);
+        lk(&state.ring).recover(&state.profile, NIGHTLIGHT_COLOR);
+    }
     tracing::info!(addr = %addr, "station-hw listening");
     for stream in listener.incoming() {
         match stream {
@@ -895,29 +1007,48 @@ fn serve(state: Arc<AppState>, addr: SocketAddr) -> std::io::Result<()> {
 // 1 Hz ticker
 // ---------------------------------------------------------------------------
 
+/// Whether the unread hint ring may light up. A runtime `STATION_HINT` wins
+/// over the compile-time value, and a non-UTF-8 runtime value fails closed
+/// and turns hints off.
+#[cfg(unix)]
+fn hints_enabled(runtime: Option<&std::ffi::OsStr>, compiled: Option<&str>) -> bool {
+    match runtime {
+        Some(raw) => matches!(raw.to_str(), Some("1" | "true")),
+        None => matches!(compiled, None | Some("1" | "true")),
+    }
+}
+
 fn ticker(state: Arc<AppState>) {
+    #[cfg(unix)]
+    let hints = hints_enabled(
+        std::env::var_os("STATION_HINT").as_deref(),
+        option_env!("STATION_HINT"),
+    );
+    #[cfg(unix)]
+    let mut hint = if hw::ring::verified_ring(&state.profile) && hints {
+        hint::bind()
+            .map_err(|_| tracing::warn!("inbox indication unavailable"))
+            .ok()
+    } else {
+        None
+    };
     loop {
         thread::sleep(Duration::from_secs(1));
         let st = Arc::clone(&state);
-        if let Err(p) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || tick_once(&st)))
-        {
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tick_once(&st);
+            #[cfg(unix)]
+            if let Some(sock) = hint.as_mut() {
+                hint::poll(sock, &st);
+            }
+        })) {
             tracing::error!(panic = %panic_msg(&*p), "ticker tick panicked; continuing");
         }
     }
 }
 
 fn tick_once(state: &Arc<AppState>) {
-    let had_clock = clock_active(state);
-    let cleared = lk(&state.arbiter).tick(Instant::now());
-    if cleared {
-        restore_leds(state);
-        // Fix #12: when the clock slot expired (or was cleared), blank
-        // the 7-seg display instead of leaving stale digits.
-        if had_clock && !clock_active(state) {
-            blank_clock(state);
-        }
-    }
+    update_effects(state, None);
     tick_clock_sync_heal(state);
     tick_ambient_weather(state);
     if !state.profile.capabilities.has_proximity {
@@ -1021,6 +1152,14 @@ fn tick_clock_sync_heal(state: &Arc<AppState>) {
     }
 }
 
+impl AmbientWeather {
+    fn yield_display(&mut self, now: Instant) {
+        self.showing = None;
+        self.last_idle_snap = None;
+        self.next_show_at = now + Duration::from_secs(WEATHER_CLOCK_SECS);
+    }
+}
+
 fn tick_ambient_weather(state: &Arc<AppState>) {
     // Consistent lock order: ambient_weather -> arbiter (clock_active).
     let mut aw = lk(&state.ambient_weather);
@@ -1040,9 +1179,7 @@ fn tick_ambient_weather(state: &Arc<AppState>) {
         if !hw::clock_display_enabled()
             || hw::snapshot_clock(&state.profile).as_ref() != Some(&sh.expected_snap)
         {
-            entry.showing = None;
-            entry.last_idle_snap = None;
-            entry.next_show_at = now + Duration::from_secs(WEATHER_CLOCK_SECS);
+            entry.yield_display(now);
             return;
         }
 
@@ -1050,15 +1187,13 @@ fn tick_ambient_weather(state: &Arc<AppState>) {
             let next_idx = sh.frame_idx + 1;
             if let Some(frame) = sh.frames.get(next_idx) {
                 let deg_on = frame.degree != DegreeMode::Off;
-                hw::render_clock_temp_at_brightness(
-                    &state.profile,
-                    &frame.text,
-                    deg_on,
-                    sh.saved_snap.max_brightness,
-                );
-                let expected =
-                    hw::snapshot_clock(&state.profile).unwrap_or_else(|| sh.saved_snap.clone());
-                sh.expected_snap = expected;
+                let Some(next) =
+                    hw::weather::draw(&state.profile, &sh.expected_snap, Some(&frame.text), deg_on)
+                else {
+                    entry.yield_display(now);
+                    return;
+                };
+                sh.expected_snap = next;
                 sh.frame_idx = next_idx;
                 sh.deg_on = deg_on;
                 sh.phase_until = now + Duration::from_secs(WEATHER_PHASE_SECS);
@@ -1066,10 +1201,8 @@ fn tick_ambient_weather(state: &Arc<AppState>) {
                 return;
             }
             // Done showing weather: restore saved stock clock snapshot.
-            hw::restore_clock_snapshot(&state.profile, &sh.saved_snap);
-            entry.showing = None;
-            entry.last_idle_snap = None;
-            entry.next_show_at = now + Duration::from_secs(WEATHER_CLOCK_SECS);
+            hw::weather::restore(&state.profile, &sh.expected_snap, &sh.saved_snap);
+            entry.yield_display(now);
             return;
         }
 
@@ -1077,17 +1210,13 @@ fn tick_ambient_weather(state: &Arc<AppState>) {
         if let Some(frame) = sh.frames.get(sh.frame_idx) {
             if frame.degree == DegreeMode::Blink {
                 let next_deg = !sh.deg_on;
-                hw::set_clock_degree(
-                    &state.profile,
-                    if next_deg {
-                        sh.saved_snap.max_brightness
-                    } else {
-                        0
-                    },
-                );
-                let expected =
-                    hw::snapshot_clock(&state.profile).unwrap_or_else(|| sh.expected_snap.clone());
-                sh.expected_snap = expected;
+                let Some(next) =
+                    hw::weather::draw(&state.profile, &sh.expected_snap, None, next_deg)
+                else {
+                    entry.yield_display(now);
+                    return;
+                };
+                sh.expected_snap = next;
                 sh.deg_on = next_deg;
                 entry.showing = Some(sh);
             }
@@ -1117,13 +1246,7 @@ fn tick_ambient_weather(state: &Arc<AppState>) {
             entry.last_idle_snap = None;
             return;
         };
-        // Never snapshot a torn mid-animation frame: the colon pair must
-        // be balanced before weather can start. A display that has been
-        // unbalanced for >= 3 heal ticks is treated as the real state and
-        // weather may proceed over it.
-        if !hw::clock_colons_balanced(&hw::clock_led_names(&state.profile), &snap)
-            && lk(&state.clock_sync_tracker).unbalanced_ticks < 3
-        {
+        if !hw::weather::idle(&snap) {
             entry.last_idle_snap = None;
             return;
         }
@@ -1133,13 +1256,12 @@ fn tick_ambient_weather(state: &Arc<AppState>) {
         }
         let first = &frames[0];
         let deg_on = first.degree != DegreeMode::Off;
-        hw::render_clock_temp_at_brightness(
-            &state.profile,
-            &first.text,
-            deg_on,
-            snap.max_brightness,
-        );
-        let expected_snap = hw::snapshot_clock(&state.profile).unwrap_or_else(|| snap.clone());
+        let Some(expected_snap) =
+            hw::weather::draw(&state.profile, &snap, Some(&first.text), deg_on)
+        else {
+            entry.yield_display(now);
+            return;
+        };
         let first_secs = if frames.len() > 1 {
             WEATHER_PHASE_SECS
         } else {
@@ -1164,9 +1286,14 @@ fn tick_ambient_weather(state: &Arc<AppState>) {
 fn main() {
     // nosemgrep: rust.lang.security.args.args -- CLI flag parsing only, argv[0] is skipped
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--storage"] {
+        println!("{}", storage::Storage::read().json());
+        return;
+    }
     let mut profile_path: Option<String> = None;
     let mut listen = DEFAULT_LISTEN.to_string();
     let mut dry_run = false;
+    let mut check_clock = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1182,8 +1309,9 @@ fn main() {
                     .unwrap_or_else(|| DEFAULT_LISTEN.into());
             }
             "--dry-run" => dry_run = true,
+            "--check-clock" => check_clock = true,
             "--version" | "-V" => {
-                println!("station-hw {}", env!("CARGO_PKG_VERSION"));
+                println!("station-hw {}", BUILD_VERSION);
                 return;
             }
             other => {
@@ -1209,7 +1337,7 @@ fn main() {
 
     init_logging(&TelemetryConfig {
         service: "station-hw".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: BUILD_VERSION.into(),
         git_sha: option_env!("GIT_SHA").unwrap_or("dev").into(),
         device_id: std::env::var("STATION_DEVICE_ID").unwrap_or_else(|_| "unknown".into()),
         site: std::env::var("STATION_SITE").unwrap_or_else(|_| "home".into()),
@@ -1226,6 +1354,14 @@ fn main() {
         }
     };
 
+    if check_clock {
+        let snap = hw::snapshot_clock(&profile);
+        println!(
+            "{}",
+            json!({"readable":snap.is_some(),"idle_clock":snap.as_ref().is_some_and(hw::weather::idle)})
+        );
+        return;
+    }
     if dry_run {
         if profile.model.trim().is_empty() {
             eprintln!("profile: empty model");
@@ -1255,6 +1391,7 @@ fn main() {
     let state = Arc::new(AppState {
         profile: Arc::new(profile),
         arbiter: Mutex::new(ResourceArbiter::new()),
+        ring: Mutex::default(),
         proximity: Mutex::new(ProximityDetector::with_thresholds(prox_near, prox_far)),
         metrics: MetricsRegistry::new(
             "station-hw",
@@ -1286,6 +1423,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn hint_switch_defaults_on_and_runtime_wins() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        assert!(hints_enabled(None, None));
+        assert!(hints_enabled(None, Some("1")));
+        assert!(hints_enabled(Some(OsStr::new("true")), Some("0")));
+        assert!(!hints_enabled(None, Some("false")));
+        assert!(!hints_enabled(Some(OsStr::new("0")), Some("1")));
+        assert!(!hints_enabled(Some(OsStr::new("false")), None));
+        assert!(!hints_enabled(Some(OsStr::new("yes")), Some("1")));
+        assert!(!hints_enabled(Some(OsStr::new("")), None));
+        assert!(!hints_enabled(Some(OsStr::from_bytes(b"\xff")), Some("1"),));
+    }
 
     #[test]
     fn constant_time_bearer_auth() {

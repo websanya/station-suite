@@ -1,19 +1,19 @@
 # Device profile: "plum" (Station Lite gen 2 class)
-# Verified layout: top RGB ring, 36-segment LED clock rendered on /dev/fb0,
+# Verified layout: top RGB ring, independent LED clock,
 # no proximity sensor, no BT audio source, no PD supply.
 
 model = "plum"
 
 # --- LED geometry ---
-# Top ring; the 36-segment clock shares /dev/fb0 via clock_led_prefix names.
-ring_leds = 12
+# The 24-bit BGR framebuffer addresses three pixels. RGB channels start at 1.
+ring_leds = 3
 logo_leds = 0
 
 # --- Framebuffers ---
 ring_fb = "/dev/fb0"
 
 # --- LED sysfs name prefixes ---
-ring_led_prefix = "plum:white:ring-"
+ring_led_prefix = "plum:red:ring"
 logo_led_prefix = "plum:white:logo-"
 clock_led_prefix = "plum:white:clock"
 
