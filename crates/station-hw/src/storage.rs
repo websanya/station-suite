@@ -46,6 +46,8 @@ pub struct Storage {
 }
 impl Storage {
     pub fn read() -> Self {
+        // Read-only statvfs/dev() query for telemetry; path is never executed or exposed.
+        // nosemgrep: rust.lang.security.current-exe.current-exe
         let path = std::env::current_exe().ok();
         let executable = path.as_deref().and_then(sample);
         let staging = std::env::var_os("STATION_HW_STAGING_DIR")

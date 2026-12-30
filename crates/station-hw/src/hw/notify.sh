@@ -56,6 +56,7 @@ awk -v l="$left" -v r="$right" '
         print "pcm.notify { type plug slave.pcm \"notify_route\" route_policy duplicate }"
     }' > "$dir/alsa.conf"
 # The independent process owns both changes, including recovery if the player dies.
+# shellcheck disable=SC2016
 setsid sh -c '
     set -eu
     dir=$1 parent=$2 original=$3 low=$4 wav=$5 player=

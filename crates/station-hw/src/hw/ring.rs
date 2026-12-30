@@ -568,6 +568,7 @@ mod tests {
         p.ring_leds = 12;
         assert!(!verified_off(&p, WARM));
         p.ring_leds = 3;
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir
         let root = std::env::temp_dir().join(format!(
             "plum-ring-{}-{}",
             std::process::id(),
@@ -648,6 +649,7 @@ mod tests {
     fn midi_preserves_stock_animation_and_checks_all_channels() {
         let mut p: DeviceProfile =
             toml::from_str(include_str!("../../../../profiles/cucumber.toml")).unwrap();
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir
         let root = std::env::temp_dir().join(format!(
             "ring-{}-{}",
             std::process::id(),
@@ -738,6 +740,7 @@ mod tests {
     impl Rig {
         fn new(source: &str, tag: &str) -> Self {
             let mut profile: DeviceProfile = toml::from_str(source).unwrap();
+            // nosemgrep: rust.lang.security.temp-dir.temp-dir
             let root = std::env::temp_dir().join(format!(
                 "ring-{tag}-{}-{}",
                 std::process::id(),

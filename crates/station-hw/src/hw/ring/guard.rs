@@ -74,6 +74,8 @@ impl Guard {
 
 #[test]
 fn crash_between_frames_preserves_both_candidates() {
+    // Test-only directory created with fs::create_dir (fails if it already exists).
+    // nosemgrep: rust.lang.security.temp-dir.temp-dir
     let path = std::env::temp_dir().join(format!("ring-record-{}", std::process::id()));
     fs::create_dir(&path).unwrap();
     let g = Guard(path.clone());
