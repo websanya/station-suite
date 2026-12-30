@@ -10,6 +10,9 @@ updates:
     cooldown:
       default-days: 7
       semver-major-days: 21
+    ignore:
+      - dependency-name: "jiff"
+        update-types: ["version-update:semver-major"]
     groups:
       sqlite-time:
         patterns:
