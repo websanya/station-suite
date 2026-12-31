@@ -23,6 +23,10 @@
 - [Security policy](https://github.com/websanya/station-suite/blob/main/SECURITY.md): Threat model, fail-closed auth defaults, and vulnerability reporting
 
 ## Related projects
+- [station-panel](https://websanya.github.io/station-panel/): Vue 3 and Legato UI web control panel for rooted Yandex Station speakers (separate repository)
+- [station-panel llms.txt](https://websanya.github.io/station-panel/llms.txt): Facts and scope for station-panel
+- [tonearm](https://websanya.github.io/tonearm/): Headless Rust Apple Music daemon with /live.mp3 and /live.flac streams (sink PCM), REST/SSE, and MCP
+- [tonearm llms.txt](https://websanya.github.io/tonearm/llms.txt): Facts and scope for tonearm
 - [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/): Standalone passive Rust MTProto Telegram-to-RSS bridge (separate repository)
 - [tg-mtproto-rss llms.txt](https://websanya.github.io/tg-mtproto-rss/llms.txt): Facts and scope for tg-mtproto-rss
 - [websanya Open Source Hub](https://websanya.github.io/): Catalog of open-source projects by Alexander Goncharov

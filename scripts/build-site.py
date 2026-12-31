@@ -22,8 +22,8 @@ ORIGIN = "https://websanya.github.io"
 BASE_URL = f"{ORIGIN}/{REPO}/"
 RU_URL = f"{ORIGIN}/{REPO}/ru/"
 GH_URL = f"https://github.com/websanya/{REPO}"
-RELATED_EN = f"{ORIGIN}/tg-mtproto-rss/"
-RELATED_RU = f"{ORIGIN}/tg-mtproto-rss/ru/"
+RELATED_EN = f"{ORIGIN}/station-panel/"
+RELATED_RU = f"{ORIGIN}/station-panel/ru/"
 
 PERSON_ID = "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"
 PERSON_SAME_AS = [
@@ -136,7 +136,7 @@ CONTENT = {
             ),
         ],
         "footer_author": "Alexander Goncharov (websanya)",
-        "footer_related": "Related project: tg-mtproto-rss",
+        "footer_related": "Related project: station-panel",
         "footer_license": "MIT OR Apache-2.0",
         "feature_list": [
             "Zero-tokio static aarch64-musl on-device hardware daemon",
@@ -242,7 +242,7 @@ CONTENT = {
             ),
         ],
         "footer_author": "Александр Гончаров (websanya)",
-        "footer_related": "Связанный проект: tg-mtproto-rss",
+        "footer_related": "Связанный проект: station-panel",
         "footer_license": "MIT OR Apache-2.0",
         "feature_list": [
             "Статический Rust-демон aarch64-musl без Tokio для железа колонки",
@@ -578,8 +578,12 @@ def render_llms() -> str:
 - [Security policy]({GH_URL}/blob/main/SECURITY.md): Threat model, fail-closed auth defaults, and vulnerability reporting
 
 ## Related projects
-- [tg-mtproto-rss]({RELATED_EN}): Standalone passive Rust MTProto Telegram-to-RSS bridge (separate repository)
-- [tg-mtproto-rss llms.txt]({RELATED_EN}llms.txt): Facts and scope for tg-mtproto-rss
+- [station-panel]({RELATED_EN}): Vue 3 and Legato UI web control panel for rooted Yandex Station speakers (separate repository)
+- [station-panel llms.txt]({RELATED_EN}llms.txt): Facts and scope for station-panel
+- [tonearm]({ORIGIN}/tonearm/): Headless Rust Apple Music daemon with /live.mp3 and /live.flac streams (sink PCM), REST/SSE, and MCP
+- [tonearm llms.txt]({ORIGIN}/tonearm/llms.txt): Facts and scope for tonearm
+- [tg-mtproto-rss]({ORIGIN}/tg-mtproto-rss/): Standalone passive Rust MTProto Telegram-to-RSS bridge (separate repository)
+- [tg-mtproto-rss llms.txt]({ORIGIN}/tg-mtproto-rss/llms.txt): Facts and scope for tg-mtproto-rss
 - [websanya Open Source Hub]({ORIGIN}/): Catalog of open-source projects by Alexander Goncharov
 - [Author llms.txt](https://websanya.ru/llms.txt): Canonical author profile
 """
