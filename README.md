@@ -152,8 +152,9 @@ gh attestation verify station-hw-aarch64-unknown-linux-musl --repo websanya/stat
 
 ## Другие проекты автора
 
-- [tonearm](https://websanya.github.io/tonearm/ru/): headless-демон Apple Music на Rust (HTTP/MP3, REST/SSE, MCP, быстрый voice-webhook для `quasar-bridge`)
-- [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/ru/): пассивный Rust MTProto-мост из закрытых Telegram-каналов в RSS 2.0 с SOCKS5
+- [station-panel](https://websanya.github.io/station-panel/ru/) (веб-панель на Vue 3 и Legato UI для рутованных умных колонок)
+- [tonearm](https://websanya.github.io/tonearm/ru/) (headless-демон Apple Music на Rust, HTTP MP3/FLAC, REST/SSE, MCP и быстрый voice-webhook для `quasar-bridge`)
+- [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/ru/) (пассивный Rust MTProto-мост из закрытых Telegram-каналов в RSS 2.0 с SOCKS5)
 - [Все проекты websanya](https://websanya.github.io/ru/)
 
 ---
@@ -162,4 +163,4 @@ gh attestation verify station-hw-aarch64-unknown-linux-musl --repo websanya/stat
 
 ## Лицензия
 
-Двойная лицензия [MIT](LICENSE-MIT) или Apache-2.0 на ваш выбор.
+Двойная лицензия [MIT](LICENSE-MIT) или [Apache-2.0](LICENSE-APACHE) на ваш выбор.

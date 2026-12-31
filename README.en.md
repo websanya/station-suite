@@ -152,8 +152,9 @@ gh attestation verify station-hw-aarch64-unknown-linux-musl --repo websanya/stat
 
 ## Other projects
 
-- [tonearm](https://websanya.github.io/tonearm/): headless Apple Music daemon in Rust (HTTP/MP3, REST/SSE, MCP, fast voice webhook for `quasar-bridge`)
-- [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/): passive Rust MTProto Telegram-to-RSS 2.0 bridge with SOCKS5
+- [station-panel](https://websanya.github.io/station-panel/) (Vue 3 and Legato UI web control panel for rooted smart speakers)
+- [tonearm](https://websanya.github.io/tonearm/) (headless Apple Music daemon in Rust, HTTP MP3/FLAC, REST/SSE, MCP, and fast voice webhook for `quasar-bridge`)
+- [tg-mtproto-rss](https://websanya.github.io/tg-mtproto-rss/) (passive Rust MTProto Telegram-to-RSS 2.0 bridge with SOCKS5)
 - [All projects by websanya](https://websanya.github.io/)
 
 ---
@@ -162,4 +163,4 @@ Support on [Boosty](https://boosty.to/websanya) helps me test station-suite on m
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or Apache-2.0 at your option.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
