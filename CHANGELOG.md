@@ -6,7 +6,7 @@
 - По умолчанию колонка выбирает 7-10 главных новостей, поднимая темы, о которых пишут сразу несколько каналов, и не называет источники вслух. Если спросить, откуда новость, она назовет один основной источник и отметит, что об этом сообщают и другие каналы.
 
 ### Changed
-- `fetch_digest_with_policy` in `station-companion-mcp` now cleans each feed separately, interleaves feeds round-robin, tracks exact distinct-source counts directly in `deduplicate_with_counts` (never splitting display names on commas), and stably ranks items within each rubric by descending source count while keeping first-seen rubric order and the `boundedDigest` wire format unchanged. The `news_digest` tool description now requests 7-10 prioritized stories with silent-by-default source attribution unless the user explicitly asks who reported a story.
+- `fetch_digest_with_policy` in `station-companion-mcp` now cleans each feed separately, interleaves feeds round-robin, tracks exact distinct-source counts directly in `deduplicate_with_counts` (never splitting display names on commas), and stably ranks items within each rubric by descending source count while keeping first-seen rubric order and the `boundedDigest` wire format unchanged. The `news_digest` tool description now requests 7-10 prioritized stories with silent-by-default source attribution unless the user explicitly asks who reported a story (#20).
 
 ## [0.9.1] - 2027-01-02
 
@@ -14,7 +14,7 @@
 - Если одну новость сообщают несколько каналов, в сводке перечисляются все эти источники через запятую, а колонка при пересказе вслух называет каждый из них.
 
 ### Changed
-- `deduplicate_items` in `station-companion-mcp` now merges duplicates strictly within the same rubric, joins unique source names in first-seen order (`", "`), fills an empty `summary` from a matching duplicate, and `format_digest_for_llm` strips brackets and line breaks from source labels while preserving the line-per-story contract. The `news_digest` tool description instructs the voice model to cite every source listed in brackets.
+- `deduplicate_items` in `station-companion-mcp` now merges duplicates strictly within the same rubric, joins unique source names in first-seen order (`", "`), fills an empty `summary` from a matching duplicate, and `format_digest_for_llm` strips brackets and line breaks from source labels while preserving the line-per-story contract. The `news_digest` tool description instructs the voice model to cite every source listed in brackets (#19).
 
 ## [0.9.0] - 2026-12-30
 
