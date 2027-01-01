@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.2] - 2027-01-02
+
+### Для пользователей
+- По умолчанию колонка выбирает 7-10 главных новостей, поднимая темы, о которых пишут сразу несколько каналов, и не называет источники вслух. Если спросить, откуда новость, она назовет один основной источник и отметит, что об этом сообщают и другие каналы.
+
+### Changed
+- `fetch_digest_with_policy` in `station-companion-mcp` now cleans each feed separately, interleaves feeds round-robin, tracks exact distinct-source counts directly in `deduplicate_with_counts` (never splitting display names on commas), and stably ranks items within each rubric by descending source count while keeping first-seen rubric order and the `boundedDigest` wire format unchanged. The `news_digest` tool description now requests 7-10 prioritized stories with silent-by-default source attribution unless the user explicitly asks who reported a story.
+
 ## [0.9.1] - 2027-01-02
 
 ### Для пользователей
