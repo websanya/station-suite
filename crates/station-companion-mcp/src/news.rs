@@ -221,16 +221,19 @@ fn tokens(text: &str) -> HashSet<String> {
 /// the FIRST kept item of the SAME rubric (rubrics never merge, and a merged
 /// kept token set is never expanded, so duplicates cannot snowball). Sources of
 /// a merged story are joined with `", "` in first-seen order; an empty summary
-/// is filled from the first duplicate that has one.
-pub fn deduplicate_items(items: Vec<NewsItem>) -> Vec<NewsItem> {
+/// is filled from the first duplicate that has one. The second tuple element
+/// is the count of distinct merged feeds, taken straight from `sources[i].len()`
+/// and never from splitting `item.source` on a comma (a feed display name may
+/// contain a literal comma).
+fn deduplicate_with_counts(items: Vec<NewsItem>) -> Vec<(NewsItem, usize)> {
     let mut kept: Vec<HashSet<String>> = Vec::new();
     let mut sources: Vec<Vec<String>> = Vec::new();
-    let mut out: Vec<NewsItem> = Vec::new();
+    let mut out: Vec<(NewsItem, usize)> = Vec::new();
     for mut item in items {
         item.source = item.source.trim().to_string();
         let toks = tokens(&format!("{} {}", item.title, item.summary));
         let dup_at = kept.iter().enumerate().position(|(i, kt)| {
-            if !out[i].rubric.eq_ignore_ascii_case(&item.rubric) {
+            if !out[i].0.rubric.eq_ignore_ascii_case(&item.rubric) {
                 return false;
             }
             let union = toks.union(kt).count();
@@ -244,10 +247,11 @@ pub fn deduplicate_items(items: Vec<NewsItem>) -> Vec<NewsItem> {
                     .any(|s| s.to_lowercase() == item_src_lower)
             {
                 sources[i].push(item.source.clone());
-                out[i].source = sources[i].join(", ");
+                out[i].0.source = sources[i].join(", ");
+                out[i].1 = sources[i].len();
             }
-            if out[i].summary.trim().is_empty() && !item.summary.trim().is_empty() {
-                out[i].summary = item.summary.clone();
+            if out[i].0.summary.trim().is_empty() && !item.summary.trim().is_empty() {
+                out[i].0.summary = item.summary.clone();
             }
             continue;
         }
@@ -255,9 +259,58 @@ pub fn deduplicate_items(items: Vec<NewsItem>) -> Vec<NewsItem> {
         if !item.source.is_empty() {
             srcs.push(item.source.clone());
         }
+        let count = srcs.len();
         kept.push(toks);
         sources.push(srcs);
-        out.push(item);
+        out.push((item, count));
+    }
+    out
+}
+
+/// Backward-compatible entry point over `deduplicate_with_counts`.
+#[allow(dead_code)]
+pub fn deduplicate_items(items: Vec<NewsItem>) -> Vec<NewsItem> {
+    deduplicate_with_counts(items)
+        .into_iter()
+        .map(|(item, _)| item)
+        .collect()
+}
+
+/// Takes index 0 of every feed, then index 1 of every feed, and so on, so
+/// stories from different feeds alternate instead of one feed crowding out
+/// the others.
+fn interleave_round_robin(feed_items: Vec<Vec<NewsItem>>) -> Vec<NewsItem> {
+    let mut out = Vec::new();
+    let depth = feed_items.iter().map(|f| f.len()).max().unwrap_or(0);
+    for i in 0..depth {
+        for feed in &feed_items {
+            if let Some(item) = feed.get(i) {
+                out.push(item.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Deduplicates, then ranks: rubric blocks keep their first-seen order
+/// (case-insensitive, matching `deduplicate_with_counts`); inside a rubric
+/// items sort by descending distinct-source count, and stable `sort_by_key`
+/// keeps round-robin order on ties.
+fn deduplicate_and_rank_items(items: Vec<NewsItem>) -> Vec<NewsItem> {
+    let mut groups: Vec<(String, Vec<(NewsItem, usize)>)> = Vec::new();
+    for (item, count) in deduplicate_with_counts(items) {
+        match groups
+            .iter()
+            .position(|(r, _)| r.eq_ignore_ascii_case(&item.rubric))
+        {
+            Some(p) => groups[p].1.push((item, count)),
+            None => groups.push((item.rubric.clone(), vec![(item, count)])),
+        }
+    }
+    let mut out = Vec::new();
+    for (_, mut group) in groups {
+        group.sort_by_key(|a| std::cmp::Reverse(a.1));
+        out.extend(group.into_iter().map(|(item, _)| item));
     }
     out
 }
@@ -480,7 +533,7 @@ pub(crate) async fn fetch_digest_with_policy(
     include_adult: bool,
     policy: &crate::news_policy::Policy,
 ) -> Vec<NewsItem> {
-    let mut all: Vec<NewsItem> = Vec::new();
+    let mut per_feed: Vec<Vec<NewsItem>> = Vec::new();
     for feed in &cfg.feeds {
         if !policy.allows(&feed.name, feed.adult, include_adult) {
             continue;
@@ -555,7 +608,7 @@ pub(crate) async fn fetch_digest_with_policy(
                         })
                         .await
                         {
-                            Ok(kept) => all.extend(kept),
+                            Ok(kept) => per_feed.push(kept),
                             Err(e) => {
                                 warn!(feed = %feed.name, error = %e, "feed parse task failed")
                             }
@@ -571,8 +624,13 @@ pub(crate) async fn fetch_digest_with_policy(
     if *policy != crate::news_policy::Policy::load() {
         return Vec::new();
     }
-    // Голосовая очистка и дедупликация в блокирующем пуле.
-    match tokio::task::spawn_blocking(move || deduplicate_items(clean_items_for_voice(all))).await {
+    // Голосовая очистка, чередование фидов и дедупликация в блокирующем пуле.
+    match tokio::task::spawn_blocking(move || {
+        let cleaned: Vec<Vec<NewsItem>> = per_feed.into_iter().map(clean_items_for_voice).collect();
+        deduplicate_and_rank_items(interleave_round_robin(cleaned))
+    })
+    .await
+    {
         Ok(items) => items,
         Err(e) => {
             warn!(error = %e, "deduplicate task failed");
@@ -846,5 +904,79 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].title, "Обычный заголовок");
         assert_eq!(out[0].summary, "");
+    }
+
+    fn mk(source: &str, rubric: &str, title: &str) -> NewsItem {
+        NewsItem {
+            source: source.into(),
+            rubric: rubric.into(),
+            title: title.into(),
+            summary: String::new(),
+        }
+    }
+
+    #[test]
+    fn interleave_round_robin_mixes_feeds_fairly() {
+        let feed = |src: &str, n: usize| -> Vec<NewsItem> {
+            (0..n)
+                .map(|i| NewsItem {
+                    source: src.into(),
+                    rubric: "main".into(),
+                    title: format!("{src} #{i}"),
+                    summary: String::new(),
+                })
+                .collect()
+        };
+        let out = interleave_round_robin(vec![feed("a", 3), feed("b", 2), feed("c", 1)]);
+        let titles: Vec<&str> = out.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(titles, vec!["a #0", "b #0", "c #0", "a #1", "b #1", "a #2"]);
+    }
+
+    #[test]
+    fn dedup_and_rank_promotes_multi_source_and_ignores_commas_in_name() {
+        let items = vec![
+            // Один фид с запятыми в названии: по-прежнему 1 источник,
+            // разбор по ',' не должен его раздувать.
+            mk("РИА, ТАСС, Вести", "main", "Мост в центре перекрыли"),
+            mk("Газпром", "main", "Отключили электричество"),
+            mk("Энерго", "main", "Отключили электричество"),
+            mk("МЧС", "main", "Прорвало плотину"),
+            mk("Газпром", "main", "Прорвало плотину"),
+            mk("Сити", "main", "Прорвало плотину"),
+            // Ничья по 1 источнику: поздний слот round-robin остается сзади.
+            mk("Губерния", "main", "Парки закрыли на ремонт"),
+        ];
+        let out = deduplicate_and_rank_items(items);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].title, "Прорвало плотину");
+        assert_eq!(out[0].source, "МЧС, Газпром, Сити");
+        assert_eq!(out[1].title, "Отключили электричество");
+        assert_eq!(out[1].source, "Газпром, Энерго");
+        assert_eq!(out[2].title, "Мост в центре перекрыли");
+        assert_eq!(out[2].source, "РИА, ТАСС, Вести");
+        assert_eq!(out[3].title, "Парки закрыли на ремонт");
+        assert_eq!(out[3].source, "Губерния");
+    }
+
+    #[test]
+    fn dedup_and_rank_preserves_rubric_order() {
+        let items = vec![
+            mk("c", "main", "Главная новость"),
+            mk("a", "chelyabinsk", "Новость региона"),
+            mk("d", "main", "Главная новость"),
+            mk("b", "chelyabinsk", "Новость региона"),
+            mk("e", "main", "Третья главная"),
+        ];
+        let out = deduplicate_and_rank_items(items);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].rubric, "main");
+        assert_eq!(out[0].title, "Главная новость");
+        assert_eq!(out[0].source, "c, d");
+        assert_eq!(out[1].rubric, "main");
+        assert_eq!(out[1].title, "Третья главная");
+        assert_eq!(out[1].source, "e");
+        assert_eq!(out[2].rubric, "chelyabinsk");
+        assert_eq!(out[2].title, "Новость региона");
+        assert_eq!(out[2].source, "a, b");
     }
 }

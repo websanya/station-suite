@@ -15,7 +15,7 @@ SITE = ROOT / "site"
 CHANGELOG = ROOT / "CHANGELOG.md"
 
 REPO = "station-suite"
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 PUBLISHED_DATE = "2026-12-17"
 RELEASE_DATE = "2027-01-02"
 ORIGIN = "https://websanya.github.io"
