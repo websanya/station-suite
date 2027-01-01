@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.1] - 2027-01-02
+
+### Для пользователей
+- Если одну новость сообщают несколько каналов, в сводке перечисляются все эти источники через запятую, а колонка при пересказе вслух называет каждый из них.
+
+### Changed
+- `deduplicate_items` in `station-companion-mcp` now merges duplicates strictly within the same rubric, joins unique source names in first-seen order (`", "`), fills an empty `summary` from a matching duplicate, and `format_digest_for_llm` strips brackets and line breaks from source labels while preserving the line-per-story contract. The `news_digest` tool description instructs the voice model to cite every source listed in brackets.
+
 ## [0.9.0] - 2026-12-30
 
 Changes since 0.4.1 (#14, closes #11, closes #12).
