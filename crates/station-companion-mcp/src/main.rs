@@ -233,7 +233,7 @@ fn tools_list(
         })
     };
     let mut list = json!({"tools": [
-        tool("news_digest", "Сводка новостей из фидов companion-контура",
+        tool("news_digest", "Сводка новостей из фидов companion-контура. В начале каждого пункта в квадратных скобках указан источник или несколько источников через запятую. При пересказе каждой новости вслух обязательно называй канал или издание из скобок, а если их указано несколько, перечисляй все каналы, которые об этом сообщают.",
              json!({"type": "object", "x-station-news": news_policy::Policy::load().revision(is_child), "properties": {"rubric": {"type": "string"}}})),
         tool("reminder_create", "Создать многоступенчатое напоминание",
              json!({"type": "object", "properties": {
