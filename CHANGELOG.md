@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.3] - 2027-01-02
+
+### Для пользователей
+- Сводка новостей обновляется быстрее и устойчивее к задержкам отдельных источников: если один-два канала отвечают медленно, колонка все равно собирает свежие темы без долгой паузы.
+
+### Changed
+- `fetch_digest_with_policy` in `station-companion-mcp` now resolves feed specs in deterministic `cfg.feeds` order and fetches them concurrently via `fetch_feeds_bounded` (`FEED_FETCH_CONCURRENCY = 8`, `HTTP_TIMEOUT = 4s`, `DIGEST_FETCH_DEADLINE = 8s`) while preserving slot order and all bearer-header / `without_url()` / size-cap invariants. Lowered `FEED_LIMIT` from 20 to 12 and capped the ranked digest at `MAX_DIGEST_ITEMS = 60` via `cap_digest_items` to cut redundant MCP payload transfer.
+
 ## [0.9.2] - 2027-01-02
 
 ### Для пользователей

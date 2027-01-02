@@ -2,17 +2,24 @@
 //! дедупликация и безопасная упаковка дайджеста для LLM.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio::time::{timeout_at, Instant};
 use tracing::warn;
 
 use crate::config::{CompanionConfig, FeedKind};
 
 const AD_MARKERS: [&str; 4] = ["erid:", "#реклама", "реклама.", "t.me/+"];
-const FEED_LIMIT: usize = 20;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+const FEED_LIMIT: usize = 12;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_FEED_BODY_BYTES: usize = 2 * 1024 * 1024;
+const FEED_FETCH_CONCURRENCY: usize = 8;
+const DIGEST_FETCH_DEADLINE: Duration = Duration::from_secs(8);
+const MAX_DIGEST_ITEMS: usize = 60;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NewsItem {
@@ -526,6 +533,127 @@ pub async fn fetch_digest_for_profile(
     fetch_digest_with_policy(client, cfg, rubric_filter, include_adult, &policy).await
 }
 
+/// Все нужное для загрузки одного фида. Без `Debug`: `url` и `bearer_token`
+/// содержат секреты.
+struct FeedSpec {
+    name: String,
+    rubric: String,
+    kind: FeedKind,
+    url: String,
+    bearer_token: Option<String>,
+}
+
+/// `None`, если фид не удалось скачать или разобрать (причина уходит в лог).
+async fn fetch_single_feed(client: &reqwest::Client, spec: &FeedSpec) -> Option<Vec<NewsItem>> {
+    // Fix #2: every reqwest error goes through `without_url()` so the
+    // token in the query string never leaks into logs.
+    let mut req = client.get(&spec.url).timeout(HTTP_TIMEOUT);
+    match spec.kind {
+        FeedKind::Rss | FeedKind::MtprotoRss => {
+            // Bearer-токен только через заголовок, никогда в query string.
+            if let Some(tok) = &spec.bearer_token {
+                req = req.bearer_auth(tok);
+            }
+        }
+        FeedKind::TelegramBridge => {}
+    }
+    let resp = match req.send().await {
+        Ok(resp) if resp.status().is_success() => resp,
+        Ok(resp) => {
+            warn!(feed = %spec.name, status = %resp.status(), "feed http error");
+            return None;
+        }
+        Err(e) => {
+            warn!(feed = %spec.name, "feed fetch error: {}", e.without_url());
+            return None;
+        }
+    };
+    let xml = match read_body_capped(resp, MAX_FEED_BODY_BYTES).await {
+        Ok(xml) => xml,
+        Err(e) => {
+            warn!(feed = %spec.name, error = %e, "read feed body");
+            return None;
+        }
+    };
+    let (name, rubric) = (spec.name.clone(), spec.rubric.clone());
+    let parsed = tokio::task::spawn_blocking(move || {
+        let mut kept = Vec::new();
+        for it in parse_rss_or_atom(&xml, &name, &rubric, FEED_LIMIT) {
+            let blob = format!("{} {}", it.title, it.summary);
+            if !is_ad_or_spam(&blob) {
+                kept.push(it);
+            }
+        }
+        kept
+    })
+    .await;
+    match parsed {
+        Ok(kept) => Some(kept),
+        Err(e) => {
+            warn!(feed = %spec.name, error = %e, "feed parse task failed");
+            None
+        }
+    }
+}
+
+/// Качает фиды параллельно (не более `concurrency` сразу) с общим дедлайном.
+/// Порядок результата совпадает с порядком `specs`, а не с порядком ответов.
+async fn fetch_feeds_bounded(
+    client: &reqwest::Client,
+    specs: Vec<FeedSpec>,
+    concurrency: usize,
+    deadline: Duration,
+) -> Vec<Vec<NewsItem>> {
+    let feed_names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+    let deadline_at = Instant::now() + deadline;
+    let total = specs.len();
+    let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut join_set = JoinSet::new();
+    for (slot, spec) in specs.into_iter().enumerate() {
+        let client = client.clone();
+        let semaphore = Arc::clone(&semaphore);
+        join_set.spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return (slot, None);
+            };
+            (slot, fetch_single_feed(&client, &spec).await)
+        });
+    }
+
+    let mut slots: Vec<Option<Vec<NewsItem>>> = (0..total).map(|_| None).collect();
+    let mut done: Vec<bool> = vec![false; total];
+    let mut completed = 0usize;
+    loop {
+        match timeout_at(deadline_at, join_set.join_next()).await {
+            Ok(Some(Ok((slot, items)))) => {
+                completed += 1;
+                done[slot] = true;
+                slots[slot] = items;
+            }
+            Ok(Some(Err(e))) => warn!(error = %e, "feed fetch task failed"),
+            Ok(None) => break,
+            Err(_) => {
+                join_set.abort_all();
+                let missed: Vec<&str> = feed_names
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !done[*i])
+                    .map(|(_, n)| n.as_str())
+                    .collect();
+                warn!(completed, total, ?missed, "digest fetch deadline exceeded");
+                break;
+            }
+        }
+    }
+    slots.into_iter().flatten().collect()
+}
+
+/// Обрезает уже отранжированный дайджест до `MAX_DIGEST_ITEMS`.
+fn cap_digest_items(mut items: Vec<NewsItem>) -> Vec<NewsItem> {
+    items.truncate(MAX_DIGEST_ITEMS);
+    items
+}
+
 pub(crate) async fn fetch_digest_with_policy(
     client: &reqwest::Client,
     cfg: &CompanionConfig,
@@ -533,7 +661,7 @@ pub(crate) async fn fetch_digest_with_policy(
     include_adult: bool,
     policy: &crate::news_policy::Policy,
 ) -> Vec<NewsItem> {
-    let mut per_feed: Vec<Vec<NewsItem>> = Vec::new();
+    let mut specs: Vec<FeedSpec> = Vec::new();
     for feed in &cfg.feeds {
         if !policy.allows(&feed.name, feed.adult, include_adult) {
             continue;
@@ -543,12 +671,12 @@ pub(crate) async fn fetch_digest_with_policy(
                 continue;
             }
         }
-        let url = match feed.kind {
-            FeedKind::Rss => feed.target.clone(),
+        let (kind, url) = match feed.kind {
+            FeedKind::Rss => (FeedKind::Rss, feed.target.clone()),
             // MtprotoRss: абсолютный URL берется как есть, иначе сборка от базы.
             FeedKind::MtprotoRss => {
                 let target = feed.target.trim();
-                if target.starts_with("http://") || target.starts_with("https://") {
+                let url = if target.starts_with("http://") || target.starts_with("https://") {
                     target.to_string()
                 } else {
                     let Some(base) = cfg.mtproto_rss_base_url.as_deref() else {
@@ -557,7 +685,8 @@ pub(crate) async fn fetch_digest_with_policy(
                     };
                     let base = base.trim_end_matches('/');
                     format!("{base}/feed/{}", target.trim_start_matches('/'))
-                }
+                };
+                (FeedKind::MtprotoRss, url)
             }
             FeedKind::TelegramBridge => {
                 let Some(base) = cfg.rss_bridge_base_url.as_deref() else {
@@ -574,60 +703,37 @@ pub(crate) async fn fetch_digest_with_policy(
                     .trim_start_matches("https://t.me/s/")
                     .trim_start_matches("https://t.me/")
                     .trim_start_matches('@');
-                format!(
+                let url = format!(
                     "{base}?action=display&bridge=TelegramBridge&username={handle}&format=Atom&token={token}"
-                )
+                );
+                (FeedKind::TelegramBridge, url)
             }
         };
-        // Fix #2: every reqwest error goes through `without_url()` so the
-        // token in the query string never leaks into logs.
-        let mut req = client.get(&url).timeout(HTTP_TIMEOUT);
-        match feed.kind {
+        let bearer_token = match kind {
             FeedKind::Rss | FeedKind::MtprotoRss => {
-                // Bearer-токен только через заголовок, никогда в query string.
-                if let Some(tok) = cfg.feed_bearer_token(feed) {
-                    req = req.bearer_auth(tok);
-                }
+                cfg.feed_bearer_token(feed).map(|t| t.to_string())
             }
-            FeedKind::TelegramBridge => {}
-        }
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                match read_body_capped(resp, MAX_FEED_BODY_BYTES).await {
-                    Ok(xml) => {
-                        let (name, rubric) = (feed.name.clone(), feed.rubric.clone());
-                        match tokio::task::spawn_blocking(move || {
-                            let mut kept = Vec::new();
-                            for it in parse_rss_or_atom(&xml, &name, &rubric, FEED_LIMIT) {
-                                let blob = format!("{} {}", it.title, it.summary);
-                                if !is_ad_or_spam(&blob) {
-                                    kept.push(it);
-                                }
-                            }
-                            kept
-                        })
-                        .await
-                        {
-                            Ok(kept) => per_feed.push(kept),
-                            Err(e) => {
-                                warn!(feed = %feed.name, error = %e, "feed parse task failed")
-                            }
-                        }
-                    }
-                    Err(e) => warn!(feed = %feed.name, error = %e, "read feed body"),
-                }
-            }
-            Ok(resp) => warn!(feed = %feed.name, status = %resp.status(), "feed http error"),
-            Err(e) => warn!(feed = %feed.name, "feed fetch error: {}", e.without_url()),
-        }
+            FeedKind::TelegramBridge => None,
+        };
+        specs.push(FeedSpec {
+            name: feed.name.clone(),
+            rubric: feed.rubric.clone(),
+            kind,
+            url,
+            bearer_token,
+        });
     }
+
+    let per_feed =
+        fetch_feeds_bounded(client, specs, FEED_FETCH_CONCURRENCY, DIGEST_FETCH_DEADLINE).await;
+
     if *policy != crate::news_policy::Policy::load() {
         return Vec::new();
     }
     // Голосовая очистка, чередование фидов и дедупликация в блокирующем пуле.
     match tokio::task::spawn_blocking(move || {
         let cleaned: Vec<Vec<NewsItem>> = per_feed.into_iter().map(clean_items_for_voice).collect();
-        deduplicate_and_rank_items(interleave_round_robin(cleaned))
+        cap_digest_items(deduplicate_and_rank_items(interleave_round_robin(cleaned)))
     })
     .await
     {
@@ -978,5 +1084,89 @@ mod tests {
         assert_eq!(out[2].rubric, "chelyabinsk");
         assert_eq!(out[2].title, "Новость региона");
         assert_eq!(out[2].source, "a, b");
+    }
+
+    /// Локальный одноразовый HTTP-сервер с одним RSS-элементом.
+    async fn serve_feed_once(delay: Duration, title: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let body = format!("<rss><channel><item><title>{title}</title></item></channel></rss>");
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let read = sock.read(&mut buf).await.expect("read request");
+            assert!(read > 0);
+            tokio::time::sleep(delay).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        format!("http://{addr}/feed")
+    }
+
+    fn test_spec(name: &str, url: String) -> FeedSpec {
+        FeedSpec {
+            name: name.into(),
+            rubric: "main".into(),
+            kind: FeedKind::Rss,
+            url,
+            bearer_token: None,
+        }
+    }
+
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+    }
+
+    #[tokio::test]
+    async fn bounded_fetch_keeps_slot_order() {
+        let slow = serve_feed_once(Duration::from_millis(120), "slow story").await;
+        let fast = serve_feed_once(Duration::ZERO, "fast story").await;
+        let specs = vec![test_spec("slow", slow), test_spec("fast", fast)];
+
+        let out = fetch_feeds_bounded(&test_client(), specs, 2, Duration::from_secs(5)).await;
+
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0][0].title, "slow story");
+        assert_eq!(out[1][0].title, "fast story");
+    }
+
+    #[tokio::test]
+    async fn bounded_fetch_deadline_keeps_completed_feeds() {
+        let slow = serve_feed_once(Duration::from_secs(2), "slow story").await;
+        let fast = serve_feed_once(Duration::ZERO, "fast story").await;
+        let specs = vec![test_spec("slow", slow), test_spec("fast", fast)];
+        let started = Instant::now();
+
+        let out = fetch_feeds_bounded(&test_client(), specs, 2, Duration::from_millis(200)).await;
+
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0][0].title, "fast story");
+    }
+
+    #[test]
+    fn cap_digest_items_keeps_leading_items() {
+        let mut items = vec![mk("a, b, c", "main", "consensus story")];
+        items.extend((1..MAX_DIGEST_ITEMS + 10).map(|i| mk("src", "main", &format!("story {i}"))));
+
+        let out = cap_digest_items(items);
+
+        assert_eq!(out.len(), MAX_DIGEST_ITEMS);
+        assert_eq!(out[0].source, "a, b, c");
+        assert_eq!(out[0].title, "consensus story");
+        assert_eq!(
+            out[MAX_DIGEST_ITEMS - 1].title,
+            format!("story {}", MAX_DIGEST_ITEMS - 1)
+        );
     }
 }
