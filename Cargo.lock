@@ -1808,7 +1808,7 @@ dependencies = [
 
 [[package]]
 name = "station-companion-mcp"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "axum",
  "jiff 1.1.1",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "station-hw"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "rustix",
  "serde",
@@ -1841,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "station-protocol"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "station-telemetry"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "serde",
  "serde_json",
